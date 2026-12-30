@@ -64,7 +64,20 @@ export async function publishBatches(
 	let rejected = 0;
 	let remoteFailure: PublishSizeError | undefined;
 	let attemptsLeft = MAX_ATTEMPTS_AFTER_413;
-	const encoded = new Map<number, { json: string; bytes: number } | null>();
+	const encoded = states.map((state, index) => {
+		if (state === "accepted") return undefined;
+		const exposure = index < exposures.length;
+		try {
+			const json = JSON.stringify(exposure ? exposures[index] : goals[index - exposures.length]);
+			const bytes = utf8Bytes(json);
+			const key = exposure ? ',"exposures":[]' : ',"goals":[]';
+			if (overhead + key.length + bytes <= MAX_BYTES) return { json, bytes, keyBytes: key.length };
+			failure = new PublishSizeError("Publish event exceeds the collector size limit");
+		} catch (error) {
+			failure = error || new Error("Cannot serialize publish event");
+		}
+		return undefined;
+	});
 
 	for (const group of [overdue, pending, retries]) {
 		let start = 0;
@@ -80,30 +93,14 @@ export async function publishBatches(
 				const index = group[end]!;
 				const exposure = index < exposures.length;
 				const items = exposure ? exposureJson : goalJson;
-				let item = encoded.get(index);
-				if (item === undefined) {
-					try {
-						const json = JSON.stringify(exposure ? exposures[index] : goals[index - exposures.length]);
-						item = { json, bytes: utf8Bytes(json) };
-					} catch (error) {
-						failure = error || new Error("Cannot serialize publish event");
-						item = null;
-					}
-					encoded.set(index, item);
-				}
+				const item = encoded[index];
 				if (!item) {
 					end++;
 					continue;
 				}
-				const separator = items.length ? 1 : (exposure ? ',"exposures":[]' : ',"goals":[]').length;
+				const separator = items.length ? 1 : item.keyBytes;
 				const nextBytes = bytes + separator + item.bytes;
 				if (indices.length && nextBytes > TARGET_BYTES) break;
-				if (nextBytes > MAX_BYTES) {
-					failure = new PublishSizeError("Publish event exceeds the collector size limit");
-					encoded.set(index, null);
-					end++;
-					continue;
-				}
 				bytes = nextBytes;
 				items.push(item.json);
 				indices.push(index);
@@ -127,7 +124,7 @@ export async function publishBatches(
 					batchLimit = Math.ceil(indices.length / 2);
 					continue;
 				}
-				encoded.delete(indices[0]!);
+				encoded[indices[0]!] = undefined;
 				states[indices[0]!] = { rejectedAt: sequence };
 				failure = error;
 				if (group !== overdue && ++rejected >= 2) throw error;
@@ -136,7 +133,7 @@ export async function publishBatches(
 			}
 
 			for (const index of indices) {
-				encoded.delete(index);
+				encoded[index] = undefined;
 				states[index] = "accepted";
 			}
 			accepted(batch);

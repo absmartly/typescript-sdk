@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { Context } from "../context";
+import { DefaultClient } from "../client";
 import { DefaultContextPublisher } from "../publisher";
 import { DefaultContextDataProvider } from "../provider";
 import { hashUnit } from "../hashing";
@@ -3383,6 +3384,79 @@ describe("Context", () => {
 			cart.items.length = 0;
 			await publishing;
 			expect(bodies[0]!.goals![0]!.properties).toEqual({ cart: { items: [1, 2] } });
+		});
+
+		it("snapshots nested properties beyond the first batch before returning", async () => {
+			const bodies: PublishParams[] = [];
+			const { context } = setup((_, body) => {
+				bodies.push(body);
+				return 200;
+			});
+			for (let i = 0; i < 4501; i++) context.track(String(i));
+			const cart = { items: [1, 2] };
+			const toJSON = vi.fn(() => cart.items.length);
+			context.track("buy", { cart, count: { toJSON } });
+			const publishing = context.publish();
+			cart.items.length = 0;
+			await publishing;
+			expect(bodies.map((body) => body.goals!.length)).toEqual([4500, 2]);
+			expect(bodies[1]!.goals![1]!.properties).toEqual({ cart: { items: [1, 2] }, count: 2 });
+			expect(toJSON).toHaveBeenCalledTimes(1);
+		});
+
+		it("queues a reentrant finalize during serialization until the failed batch is restored", async () => {
+			const { context, requests } = setup((names) => names.length === 1 && names[0] === "first" ? 401 : 200);
+			let finalizing: Promise<void> | undefined;
+			const toJSON = vi.fn(() => {
+				if (!finalizing) {
+					context.track("second");
+					finalizing = context.finalize();
+				}
+				return 1;
+			});
+			context.track("first", { value: { toJSON } });
+			const publishing = context.publish();
+			await expect(publishing).rejects.toThrow("<html>rejected</html>");
+			await finalizing;
+			expect(requests.map((request) => request.names)).toEqual([["first"], ["first", "second"]]);
+			expect(toJSON).toHaveBeenCalledTimes(2);
+			expect(context.pending()).toBe(0);
+			expect(context.isFinalized()).toBe(true);
+		});
+
+		it("shares a finalize already in progress with synchronous serializers", async () => {
+			const { context, requests } = setup(() => 200);
+			let nested: Promise<void> | undefined;
+			const toJSON = vi.fn(() => {
+				nested = context.finalize();
+				return 1;
+			});
+			context.track("first", { value: { toJSON } });
+			const finalizing = context.finalize();
+			await Promise.all([finalizing, nested]);
+			expect(nested).toBe(finalizing);
+			expect(requests.map((request) => request.names)).toEqual([["first"]]);
+			expect(toJSON).toHaveBeenCalledTimes(1);
+			expect(defaultEventLogger.mock.calls.filter(([, name]) => name === "finalize")).toHaveLength(1);
+		});
+
+		it.each(["put", "request"])("respects an overridden %s with inherited publish", async (method) => {
+			const transport = vi.fn().mockResolvedValue({});
+			const CustomClient = method === "put"
+				? class extends DefaultClient { override put = transport; }
+				: class extends DefaultClient { override request = transport; };
+			const fetchImpl = vi.fn(async () => new Response("{}"));
+			const client = new CustomClient({
+				application: "website", environment: "test", endpoint: "https://example.test", apiKey: "test", fetchImpl,
+			});
+			const { context } = setup(() => 200, { client });
+			for (let i = 0; i < 4501; i++) context.track(String(i));
+			await context.publish({ path: "/context", timeout: 123 });
+			expect(fetchImpl).not.toHaveBeenCalled();
+			expect(transport).toHaveBeenCalledTimes(1);
+			expect(transport.mock.calls[0]![0]).toMatchObject({ path: "/context", timeout: 123 });
+			expect(transport.mock.calls[0]![0].body.goals).toHaveLength(4501);
+			expect(context.pending()).toBe(0);
 		});
 
 		it("retains the unsent tail when the caller aborts between requests", async () => {

@@ -52,6 +52,16 @@ type ContextOptionsInternal = {
 	includeSystemAttributes?: boolean;
 };
 
+function deferred() {
+	let resolve!: () => void;
+	let reject!: (error: unknown) => void;
+	const promise = new Promise<void>((onSuccess, onFailure) => {
+		resolve = onSuccess;
+		reject = onFailure;
+	});
+	return { promise, resolve, reject };
+}
+
 export class Context {
 	private readonly _assigners: Record<string, VariantAssigner>;
 	private readonly _attrs: Attribute[];
@@ -897,6 +907,10 @@ export class Context {
 
 	private _publishSnapshot(request: PublishParams, callback?: (error?: Error) => void, options?: ClientRequestOptions) {
 		const client = this._publisher.publish === DefaultContextPublisher.prototype.publish ? this._sdk.getClient() : null;
+		const batchClient = client instanceof DefaultClient &&
+			client.publish === DefaultClient.prototype.publish &&
+			client.put === DefaultClient.prototype.put &&
+			client.request === DefaultClient.prototype.request ? client : null;
 		const pendingExposures = this._exposures;
 		const pendingGoals = this._goals;
 		const sequence = ++this._publishSequence;
@@ -927,14 +941,9 @@ export class Context {
 			callback?.(error);
 		};
 
-		if (client instanceof DefaultClient && client.publish === DefaultClient.prototype.publish) {
-			this._publishing = publishBatches(
-				request,
-				states,
-				sequence,
-				(payload, bytes) => Promise.resolve().then(() => client.publishBatch(payload, bytes, options)),
-				(batch) => this._logEvent("publish", batch),
-			);
+		if (batchClient) {
+			const publishing = deferred();
+			this._publishing = publishing.promise;
 			this._publishing.then(() => {
 				this._publishing = undefined;
 				callback?.();
@@ -942,6 +951,13 @@ export class Context {
 				this._publishing = undefined;
 				onFailure(error);
 			});
+			publishBatches(
+				request,
+				states,
+				sequence,
+				(payload, bytes) => batchClient.publishBatch(payload, bytes, options),
+				(batch) => this._logEvent("publish", batch),
+			).then(publishing.resolve, publishing.reject);
 		} else {
 			try {
 				Promise.resolve(this._publisher.publish(request, this._sdk, this, options)).then(() => {
@@ -1081,21 +1097,21 @@ export class Context {
 				}
 
 				if (this._publishing || this.pending() > 0) {
-					this._finalizing = new Promise<void>((resolve, reject) => {
-						this._flush((error) => {
-							this._finalizing = null;
+					const finalizing = deferred();
+					this._finalizing = finalizing.promise;
+					this._flush((error) => {
+						this._finalizing = null;
 
-							if (error) {
-								reject(error);
-							} else {
-								this._finalized = true;
-								this._logEvent("finalize");
-								resolve();
-							}
-						}, requestOptions);
-					});
+						if (error) {
+							finalizing.reject(error);
+						} else {
+							this._finalized = true;
+							this._logEvent("finalize");
+							finalizing.resolve();
+						}
+					}, requestOptions);
 
-					return this._finalizing;
+					return finalizing.promise;
 				}
 
 				this._finalized = true;
