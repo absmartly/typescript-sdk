@@ -3341,6 +3341,139 @@ describe("Context", () => {
 			expect(requests.at(-1)!.names).toEqual(["invalid"]);
 		});
 
+		it.each(["publish", "finalize"] as const)("snapshots a queued %s at invocation", async (method) => {
+			const seen: PublishParams[] = [];
+			const { context, requests } = setup((_, body) => {
+				seen.push(body);
+				return 200;
+			});
+			context.track("first");
+			const first = context.publish();
+			const cart = { items: [1] };
+			const toJSON = vi.fn(() => cart.items.length);
+			context.attribute("shared", cart);
+			context.track("buy", { cart, count: { toJSON } });
+			const next = context[method]();
+			cart.items.length = 0;
+			expect(requests).toHaveLength(1);
+			await Promise.all([first, next]);
+			expect(requests.map((request) => request.names)).toEqual([["first"], ["buy"]]);
+			expect(seen[1]!.goals![0]!.properties).toEqual({ cart: { items: [1] }, count: 1 });
+			expect(seen[1]!.attributes!.find((item) => item.name === "shared")!.value).toEqual({ items: [1] });
+			expect(toJSON).toHaveBeenCalledTimes(1);
+			expect(context.pending()).toBe(0);
+			expect(context.isFinalized()).toBe(method === "finalize");
+		});
+
+		it("keeps queued calls separate and retries only a failed tail before the next snapshot", async () => {
+			const statuses = [200, 401, 200, 200];
+			const seen: unknown[] = [];
+			const { context, requests } = setup((_, body) => {
+				seen.push(body.goals!.at(-1)!.properties);
+				return statuses.shift()!;
+			});
+			for (let i = 0; i < 4501; i++) context.track(String(i));
+			const first = context.publish();
+			const cart = { items: [1] };
+			context.track("second", { cart });
+			const second = context.publish();
+			cart.items.push(2);
+			context.track("third", { cart });
+			const third = context.publish();
+			cart.items.push(3);
+			context.track("later");
+			await Promise.all([expect(first).rejects.toThrow("<html>rejected</html>"), second, third]);
+			expect(requests[0]!.names).toHaveLength(4500);
+			expect(requests.slice(1).map((r) => r.names)).toEqual([["4500"], ["4500", "second"], ["third"]]);
+			expect(seen.slice(2)).toEqual([{ cart: { items: [1] } }, { cart: { items: [1, 2] } }]);
+			expect(context.pending()).toBe(1);
+		});
+
+		it("keeps the original wire value when a queued call retries an unconfirmed event", async () => {
+			const seen: unknown[] = [];
+			const { context } = setup((_, body) => {
+				seen.push(body.goals![0]!.properties);
+				return seen.length === 1 ? 401 : 200;
+			});
+			const cart = { items: [1] };
+			context.track("first", { cart });
+			const first = context.publish();
+			context.track("second");
+			const next = context.finalize();
+			cart.items.length = 0;
+			await Promise.all([expect(first).rejects.toThrow("<html>rejected</html>"), next]);
+			expect(seen).toEqual([{ cart: { items: [1] } }, { cart: { items: [1] } }]);
+			expect(context.pending()).toBe(0);
+		});
+
+		it("lets a metadata serializer queue an empty publish without serializing recursively", async () => {
+			const { context, requests } = setup(() => 200);
+			let nested: Promise<void> | undefined;
+			const toJSON = vi.fn(() => {
+				nested = context.publish();
+				return 1;
+			});
+			context.attribute("shared", { toJSON });
+			context.track("first");
+			await context.publish();
+			await nested;
+			expect(requests.map((request) => request.names)).toEqual([["first"]]);
+			expect(toJSON).toHaveBeenCalledTimes(1);
+		});
+
+		it("restores both snapshots when queued metadata cannot be serialized after a failed send", async () => {
+			const { context, requests } = setup((names) => names.length === 1 ? 401 : 200);
+			context.track("first");
+			const first = context.publish();
+			const bad: Record<string, unknown> = {};
+			bad.self = bad;
+			context.attribute("shared", bad);
+			context.track("second");
+			const second = context.publish();
+			delete bad.self;
+			await Promise.all([expect(first).rejects.toThrow("<html>rejected</html>"), expect(second).rejects.toThrow(TypeError)]);
+			expect(context.pending()).toBe(2);
+			await context.publish();
+			expect(requests.map((request) => request.names)).toEqual([["first"], ["first", "second"]]);
+			expect(context.pending()).toBe(0);
+		});
+
+		it("preserves a queued serialization failure while sending surrounding goals", async () => {
+			const { context, requests } = setup(() => 200);
+			context.track("first");
+			const first = context.publish();
+			const bad: Record<string, unknown> = {};
+			bad.self = bad;
+			context.track("bad", { bad });
+			context.track("valid");
+			const second = context.publish();
+			delete bad.self;
+			await first;
+			await expect(second).rejects.toThrow(TypeError);
+			expect(context.pending()).toBe(1);
+			await context.publish();
+			expect(requests.map((r) => r.names)).toEqual([["first"], ["valid"], ["bad"]]);
+		});
+
+		it("skips a locally oversized overdue retry so a recovered goal can progress", async () => {
+			let recovery = false;
+			const { context, requests } = setup((names) => recovery && names.every((n) => n === "recovered") ? 200 : 413);
+			context.track("large", { data: "x".repeat(10 * mib - 1024) });
+			context.track("recovered");
+			await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+			context.attribute("shared", "x".repeat(1024));
+			recovery = true;
+			for (let i = 0; i < 2; i++) {
+				context.track("badA" + i);
+				context.track("badB" + i);
+				await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+			}
+			expect(requests.map((request) => request.names).filter((names) => names.includes("recovered"))).toEqual([
+				["recovered"], ["recovered"],
+			]);
+			expect(context.pending()).toBe(5);
+		});
+
 		it("runs a queued finalize after a failing publish", async () => {
 			const statuses = [401, 200];
 			const { context, requests } = setup(() => statuses.shift()!);
@@ -3370,6 +3503,19 @@ describe("Context", () => {
 			await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
 			expect(requests).toHaveLength(33);
 			expect(context.pending()).toBe(100 - requests.filter((r) => r.names.length === 1).length);
+		});
+
+		it("counts a transient 503 retry separately from the 32 additional logical sends", async () => {
+			let calls = 0;
+			const { context, requests } = setup((names) => {
+				if (++calls === 2) return 503;
+				return names.length > 1 ? 413 : 200;
+			});
+			for (let i = 0; i < 100; i++) context.track(String(i));
+			await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+			expect(requests).toHaveLength(34);
+			expect(requests[1]!.names).toEqual(requests[2]!.names);
+			expect(context.pending()).toBe(87);
 		});
 
 		it("serializes the first request before the caller can mutate nested properties", async () => {
@@ -3419,7 +3565,7 @@ describe("Context", () => {
 			await expect(publishing).rejects.toThrow("<html>rejected</html>");
 			await finalizing;
 			expect(requests.map((request) => request.names)).toEqual([["first"], ["first", "second"]]);
-			expect(toJSON).toHaveBeenCalledTimes(2);
+			expect(toJSON).toHaveBeenCalledTimes(1);
 			expect(context.pending()).toBe(0);
 			expect(context.isFinalized()).toBe(true);
 		});

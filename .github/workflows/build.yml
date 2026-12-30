@@ -19,3 +19,13 @@ jobs:
 
       - name: Run npm build
         run: npm run build
+
+      - name: Set up Node 14 for package compatibility checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: '14.21.3'
+
+      - name: Load both package entry points
+        run: |
+          node -e 'require("assert").strictEqual(typeof require("@absmartly/javascript-sdk").SDK, "function")'
+          node --input-type=module -e 'import assert from "assert"; import { SDK } from "@absmartly/javascript-sdk"; assert.strictEqual(typeof SDK, "function")'
