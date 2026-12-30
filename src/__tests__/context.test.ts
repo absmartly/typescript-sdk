@@ -3440,6 +3440,46 @@ describe("Context", () => {
 			expect(defaultEventLogger.mock.calls.filter(([, name]) => name === "finalize")).toHaveLength(1);
 		});
 
+		it.each([200, 401])("drains goals tracked by a finalize serializer with status %i", async (status) => {
+			const seen: unknown[] = [];
+			const { context, requests } = setup((names, body) => {
+				if (names[0] === "second") return status;
+				seen.push(body.goals![0]!.properties!.discount);
+				return 200;
+			});
+			const toJSON = vi.fn(() => {
+				const discount = context.peekVariableValue("discount", 3);
+				context.track("second");
+				return discount;
+			});
+			context.track("first", { discount: { toJSON } });
+			const finalizing = context.finalize();
+			expect(() => context.track("late")).toThrow("finalized");
+			if (status === 200) await finalizing;
+			else await expect(finalizing).rejects.toThrow("<html>rejected</html>");
+			expect(seen).toEqual([3]);
+			expect(requests.map((request) => request.names)).toEqual([["first"], ["second"]]);
+			expect(toJSON).toHaveBeenCalledTimes(1);
+			expect(context.pending()).toBe(status === 200 ? 0 : 1);
+			expect(context.isFinalized()).toBe(status === 200);
+		});
+
+		it("uses an overridden publish on a default client", async () => {
+			const publish = vi.fn().mockResolvedValue({});
+			const fetchImpl = vi.fn(async () => new Response("{}"));
+			const client = new DefaultClient({
+				application: "website", environment: "test", endpoint: "https://example.test", apiKey: "test", fetchImpl,
+			});
+			client.publish = publish;
+			const { context } = setup(() => 200, { client });
+			context.track("first");
+			await context.publish({ path: "/context", timeout: 123 });
+			expect(fetchImpl).not.toHaveBeenCalled();
+			expect(publish).toHaveBeenCalledTimes(1);
+			expect(publish.mock.calls[0]![0].goals.map((goal: { name: string }) => goal.name)).toEqual(["first"]);
+			expect(publish.mock.calls[0]![1]).toEqual({ path: "/context", timeout: 123 });
+		});
+
 		it.each(["put", "request"])("respects an overridden %s with inherited publish", async (method) => {
 			const transport = vi.fn().mockResolvedValue({});
 			const CustomClient = method === "put"

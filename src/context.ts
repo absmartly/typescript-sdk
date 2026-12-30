@@ -79,7 +79,7 @@ export class Context {
 	private _failed: boolean;
 	private _failedError: Error | null = null;
 	private _finalized: boolean;
-	private _finalizing: Promise<void> | null = null;
+	private _finalizing: { promise: Promise<void>; sealed: boolean } | null = null;
 	private _goals: GoalAchievement[];
 	private _index!: Record<string, Experiment>;
 	private _indexVariables!: Record<string, Experiment[]>;
@@ -152,7 +152,7 @@ export class Context {
 	}
 
 	isFinalizing() {
-		return !this._finalized && this._finalizing != null;
+		return this._finalizing?.sealed === true;
 	}
 
 	isFinalized() {
@@ -1097,9 +1097,9 @@ export class Context {
 				}
 
 				if (this._publishing || this.pending() > 0) {
-					const finalizing = deferred();
-					this._finalizing = finalizing.promise;
-					this._flush((error) => {
+					const finalizing = { ...deferred(), sealed: false };
+					this._finalizing = finalizing;
+					const finish = (error?: Error) => {
 						this._finalizing = null;
 
 						if (error) {
@@ -1109,7 +1109,12 @@ export class Context {
 							this._logEvent("finalize");
 							finalizing.resolve();
 						}
+					};
+					this._flush((error) => {
+						if (!error && this.pending() > 0) this._flush(finish, requestOptions);
+						else finish(error);
 					}, requestOptions);
+					finalizing.sealed = true;
 
 					return finalizing.promise;
 				}
@@ -1120,7 +1125,7 @@ export class Context {
 				return Promise.resolve();
 			}
 
-			return this._finalizing;
+			return this._finalizing.promise;
 		}
 
 		return Promise.resolve();
