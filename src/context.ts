@@ -55,6 +55,7 @@ type ContextOptionsInternal = {
 type PublishSlot = {
 	done: Promise<void>;
 	snapshots: PublishSnapshots;
+	hasNewEvents: boolean;
 	retry?: { exposures: Exposure[]; goals: GoalAchievement[] };
 };
 
@@ -949,14 +950,29 @@ export class Context {
 			callback?.(error);
 		};
 
+		const capture = <T>(serialize: () => T) => {
+			const finalizing = this._finalizing;
+			if (!finalizing?.sealed) return serialize();
+			finalizing.sealed = false;
+			try {
+				return serialize();
+			} finally {
+				finalizing.sealed = true;
+			}
+		};
+
 		if (batchClient) {
 			const previous = this._publishing;
 			const publishing = deferred();
-			const slot: PublishSlot = { done: publishing.promise, snapshots: previous?.snapshots ?? new PublishSnapshots() };
+			const slot: PublishSlot = {
+				done: publishing.promise,
+				snapshots: previous?.snapshots ?? new PublishSnapshots(),
+				hasNewEvents: states.length > 0,
+			};
 			this._publishing = slot;
 
 			const send = async () => {
-				const snapshot = slot.snapshots.capture(request);
+				const snapshot = capture(() => slot.snapshots.capture(request));
 				if (previous) {
 					await previous.done;
 					if (previous.retry) {
@@ -991,7 +1007,7 @@ export class Context {
 			});
 		} else {
 			try {
-				Promise.resolve(this._publisher.publish(request, this._sdk, this, options)).then(() => {
+				Promise.resolve(capture(() => this._publisher.publish(request, this._sdk, this, options))).then(() => {
 					this._logEvent("publish", request);
 					callback?.();
 				}, onFailure);
@@ -1128,9 +1144,17 @@ export class Context {
 				}
 
 				if (this._publishing || this.pending() > 0) {
-					const finalizing = { ...deferred(), sealed: false };
+					const finalizing = { ...deferred(), sealed: true };
 					this._finalizing = finalizing;
 					const finish = (error?: Error) => {
+						if (!error && (this.pending() > 0 || this._publishing?.hasNewEvents)) {
+							this._flush(finish, requestOptions);
+							return;
+						}
+						if (!error && this._publishing) {
+							this._publishing.done.then(() => finish());
+							return;
+						}
 						this._finalizing = null;
 
 						if (error) {
@@ -1141,11 +1165,7 @@ export class Context {
 							finalizing.resolve();
 						}
 					};
-					this._flush((error) => {
-						if (!error && (this._publishing || this.pending() > 0)) this._flush(finish, requestOptions);
-						else finish(error);
-					}, requestOptions);
-					finalizing.sealed = true;
+					this._flush(finish, requestOptions);
 
 					return finalizing.promise;
 				}

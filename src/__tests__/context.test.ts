@@ -3326,6 +3326,25 @@ describe("Context", () => {
 			expect(context.pending()).toBe(10 * count);
 		});
 
+		it("delivers a waiting goal while new exposures keep forcing singleton batches", async () => {
+			const delivered: string[] = [];
+			const { context, requests } = setup((names, body) => {
+				if (body.exposures && names.length > 1) return 413;
+				delivered.push(...names);
+				return 200;
+			});
+			context.track("waiting");
+			for (let i = 0; i < 8; i++) {
+				const start = requests.length;
+				for (let j = 0; j < 50; j++) context.treatment("exp_" + i + "_" + j);
+				await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+				expect(requests.length - start).toBeLessThanOrEqual(33);
+				expect(delivered.length + context.pending()).toBe(1 + (i + 1) * 50);
+			}
+			expect(delivered.filter((name) => name === "waiting")).toEqual(["waiting"]);
+			expect(new Set(delivered).size).toBe(delivered.length);
+		});
+
 		it("sends valid events around unserializable goals and retains the invalid goal", async () => {
 			const { context, requests } = setup(() => 200);
 			const invalid: Record<string, unknown> = {};
@@ -3479,6 +3498,83 @@ describe("Context", () => {
 			expect(seen.map((body) => body.goals!.map((goal) => goal.name))).toEqual([["first"], ["first", "second"]]);
 			expect(seen[1]!.goals![1]!.properties).toEqual({ cart: { items: [1, 2] } });
 			expect(seen[1]!.attributes!.find((item) => item.name === "shared")!.value).toEqual({ items: [1, 2] });
+			expect(context.pending()).toBe(0);
+		});
+
+		it("waits for an empty reentrant publish without recapturing attributes on finalize", async () => {
+			const { context, requests } = setup(() => 200);
+			let nested: Promise<void> | undefined;
+			const toJSON = vi.fn(() => {
+				if (nested) throw new Error("Repeated serialization");
+				nested = context.publish();
+				return undefined;
+			});
+			context.attribute("shared", { toJSON });
+			context.track("first");
+			await context.finalize();
+			await nested;
+			expect(requests.map((request) => request.names)).toEqual([["first"]]);
+			expect(toJSON).toHaveBeenCalledTimes(1);
+			expect(context.isFinalized()).toBe(true);
+		});
+
+		it("retains both calls when the shared attribute serializer fails after reentry", async () => {
+			const { context, requests } = setup(() => 200);
+			let nested: Promise<void> | undefined;
+			const toJSON = vi.fn(() => {
+				if (nested) return 1;
+				context.track("second");
+				nested = context.publish();
+				throw new Error("Cannot encode attribute");
+			});
+			context.attribute("shared", { toJSON });
+			context.track("first");
+			const first = context.publish();
+			await Promise.all([first, nested].map((call) => expect(call).rejects.toThrow("Cannot encode attribute")));
+			expect(requests).toHaveLength(0);
+			expect(context.pending()).toBe(2);
+			await context.publish();
+			expect(requests.map((request) => request.names)).toEqual([["first", "second"]]);
+			expect(toJSON).toHaveBeenCalledTimes(2);
+			expect(context.pending()).toBe(0);
+		});
+
+		it("preserves each publish's metadata when an attribute serializer publishes again", async () => {
+			const seen: PublishParams[] = [];
+			const { context } = setup((_, body) => {
+				seen.push(body);
+				return 200;
+			});
+			const cart = { items: [1] };
+			let nested: Promise<void> | undefined;
+			const toJSON = vi.fn((key: string) => {
+				vi.mocked(Date.now).mockReturnValue(timeOrigin + 1);
+				cart.items.push(2);
+				context.unit("device_id", 42);
+				context.attribute("extra", cart);
+				context.track("second");
+				nested = context.publish();
+				cart.items.length = 0;
+				return key;
+			});
+			context.attribute("cart", cart);
+			context.attribute("shared", { toJSON });
+			context.track("first");
+			const first = context.publish();
+			expect(seen).toHaveLength(1);
+			await Promise.all([first, nested]);
+			expect(toJSON).toHaveBeenCalledTimes(1);
+			expect(seen.map((body) => body.goals!.map((goal) => goal.name))).toEqual([["first"], ["second"]]);
+			expect(seen.map((body) => body.units)).toEqual([publishUnits, [...publishUnits, { type: "device_id", uid: hashUnit(42) }]]);
+			expect(seen.map((body) => body.publishedAt)).toEqual([timeOrigin, timeOrigin + 1]);
+			expect(seen.map((body) => body.attributes!.filter((item) => ["cart", "shared", "extra"].includes(item.name)))).toEqual([
+				[{ name: "cart", value: { items: [1] }, setAt: timeOrigin }, { name: "shared", value: "value", setAt: timeOrigin }],
+				[
+					{ name: "cart", value: { items: [1, 2] }, setAt: timeOrigin },
+					{ name: "shared", value: "value", setAt: timeOrigin },
+					{ name: "extra", value: { items: [1, 2] }, setAt: timeOrigin + 1 },
+				],
+			]);
 			expect(context.pending()).toBe(0);
 		});
 
@@ -3669,6 +3765,45 @@ describe("Context", () => {
 			expect(toJSON).toHaveBeenCalledTimes(1);
 			expect(context.pending()).toBe(status === 200 ? 0 : 1);
 			expect(context.isFinalized()).toBe(status === 200);
+		});
+
+		it.each([200, 401])("allows synchronous reads during every finalize pass and drains through status %i", async (status) => {
+			const seen: unknown[] = [];
+			const blocked: boolean[] = [];
+			const { context, requests } = setup((names, body) => {
+				seen.push(body.goals![0]!.properties!.discount);
+				blocked.push(context.isFinalizing());
+				return names[0] === "third" && seen.length === 3 ? status : 200;
+			});
+			const third = vi.fn(() => context.peekVariableValue("discount", 3));
+			const second = vi.fn(() => {
+				const discount = context.peekVariableValue("discount", 2);
+				context.track("third", { discount: { toJSON: third } });
+				return discount;
+			});
+			const first = vi.fn(() => {
+				context.track("second", { discount: { toJSON: second } });
+				return context.peekVariableValue("discount", 1);
+			});
+			context.track("first", { discount: { toJSON: first } });
+			const finalizing = context.finalize();
+			expect(() => context.track("late")).toThrow("finalized");
+			expect(() => context.peekVariableValue("discount", 0)).toThrow("finalized");
+			if (status === 401) {
+				await expect(finalizing).rejects.toThrow("<html>rejected</html>");
+				expect(context.pending()).toBe(1);
+				expect(context.isFinalized()).toBe(false);
+				await context.finalize();
+			} else await finalizing;
+			expect(seen).toEqual(status === 401 ? [1, 2, 3, 3] : [1, 2, 3]);
+			expect(blocked.every(Boolean)).toBe(true);
+			expect(requests.map((r) => r.names)).toEqual(status === 401
+				? [["first"], ["second"], ["third"], ["third"]] : [["first"], ["second"], ["third"]]);
+			expect(first).toHaveBeenCalledTimes(1);
+			expect(second).toHaveBeenCalledTimes(1);
+			expect(third).toHaveBeenCalledTimes(status === 401 ? 2 : 1);
+			expect(context.pending()).toBe(0);
+			expect(context.isFinalized()).toBe(true);
 		});
 
 		it("waits for a publish started by a finalize serializer and leaves failed retries accessible", async () => {

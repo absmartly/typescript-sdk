@@ -38,32 +38,45 @@ function encodeEvent(event: object) {
 	}
 }
 
-type PublishSnapshot = {
-	events: WeakMap<object, ReturnType<typeof encodeEvent>>;
-	envelope: string;
-	error?: unknown;
-};
+type AttributeValue = { json: string; error?: unknown };
 
 export class PublishSnapshots {
-	private readonly events: PublishSnapshot["events"] = new WeakMap();
-	private encodingMetadata?: PublishSnapshot;
+	private readonly events = new WeakMap<object, ReturnType<typeof encodeEvent>>();
+	private readonly encoding = new Map<unknown, AttributeValue>();
 
-	capture(request: PublishParams): PublishSnapshot {
-		const { exposures = [], goals = [], ...metadata } = request;
+	private captureValue(value: unknown): AttributeValue {
+		const active = this.encoding.get(value);
+		if (active) return active;
+		const encoded: AttributeValue = { json: "" };
+		this.encoding.set(value, encoded);
+		try {
+			encoded.json = JSON.stringify({ value }).slice(1, -1);
+		} catch (error) {
+			encoded.error = error || new Error("Cannot serialize publish metadata");
+		} finally {
+			this.encoding.delete(value);
+		}
+		return encoded;
+	}
+
+	capture(request: PublishParams) {
+		const { exposures = [], goals = [], attributes, ...metadata } = request;
 		for (const event of exposures) this.events.set(event, encodeEvent(event));
 		for (const event of goals) this.events.set(event, encodeEvent(event));
-		if (this.encodingMetadata) return this.encodingMetadata;
-
-		const snapshot: PublishSnapshot = { events: this.events, envelope: "" };
-		this.encodingMetadata = snapshot;
-		try {
-			snapshot.envelope = JSON.stringify(metadata).slice(0, -1);
-		} catch (error) {
-			snapshot.error = error || new Error("Cannot serialize publish metadata");
-		} finally {
-			this.encodingMetadata = undefined;
-		}
-		return snapshot;
+		const prefix = JSON.stringify(metadata).slice(0, -1);
+		const fields = attributes?.map(({ name, value, setAt }) => ({ name, value: this.captureValue(value), setAt }));
+		return {
+			events: this.events,
+			get envelope() {
+				if (!fields) return prefix;
+				const items = fields.map(({ name, value, setAt }) => {
+					if ("error" in value) throw value.error;
+					const property = value.json ? value.json + "," : "";
+					return '{"name":' + JSON.stringify(name) + "," + property + '"setAt":' + JSON.stringify(setAt) + "}";
+				});
+				return prefix + ',"attributes":[' + items.join(",") + "]";
+			},
+		};
 	}
 }
 
@@ -77,7 +90,6 @@ export async function publishBatches(
 ): Promise<void> {
 	const { exposures = [], goals = [], ...metadata } = request;
 	const limit = Math.floor(MAX_MESSAGES / Math.max(1, request.units.length));
-	if ("error" in snapshot) throw snapshot.error;
 	const { envelope, events } = snapshot;
 	const overhead = utf8Bytes(envelope) + 1;
 	if (!limit || overhead >= MAX_BYTES) throw new PublishSizeError("Publish metadata exceeds the collector limit");
