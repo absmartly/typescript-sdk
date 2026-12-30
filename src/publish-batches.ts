@@ -5,7 +5,8 @@ const MAX_BYTES = 10 * 1024 * 1024;
 const MAX_MESSAGES = 9000;
 const MAX_ATTEMPTS_AFTER_413 = 32;
 
-export type PublishState = "pending" | "accepted" | number;
+export type PublishHistory = { queuedAt: number } | { rejectedAt: number };
+export type PublishState = "pending" | "accepted" | PublishHistory;
 
 export class PublishSizeError extends Error {
 	readonly status = 413;
@@ -41,19 +42,22 @@ export async function publishBatches(
 	const overhead = utf8Bytes(envelope) + 1;
 	if (!limit || overhead >= MAX_BYTES) throw new PublishSizeError("Publish metadata exceeds the collector limit");
 
-	const pending: number[] = [];
-	const deferred: { index: number; lastRejected: number }[] = [];
+	const fresh: number[] = [];
+	const waiting: { index: number; sequence: number }[] = [];
+	const deferred: { index: number; sequence: number }[] = [];
 	states.forEach((state, index) => {
-		if (typeof state === "number") {
-			deferred.push({ index, lastRejected: state });
-		} else {
-			pending.push(index);
+		if (state === "pending") fresh.push(index);
+		else if (state !== "accepted") {
+			if ("rejectedAt" in state) deferred.push({ index, sequence: state.rejectedAt });
+			else waiting.push({ index, sequence: state.queuedAt });
 		}
 	});
-	deferred.sort((a, b) => a.lastRejected - b.lastRejected);
-	const retries = deferred.map((event) => event.index);
+	const pending = waiting.length
+		? waiting.sort((a, b) => a.sequence - b.sequence).map((event) => event.index).concat(fresh)
+		: fresh;
+	const retries = deferred.sort((a, b) => a.sequence - b.sequence).map((event) => event.index);
 	const oldest = deferred[0];
-	const overdue = pending.length && oldest && oldest.lastRejected < sequence - 1 ? retries.splice(0, 1) : [];
+	const overdue = pending.length && oldest && oldest.sequence < sequence - 1 ? retries.splice(0, 1) : [];
 
 	let batchLimit = limit;
 	let failure: unknown;
@@ -124,9 +128,9 @@ export async function publishBatches(
 					continue;
 				}
 				encoded.delete(indices[0]!);
-				states[indices[0]!] = sequence;
+				states[indices[0]!] = { rejectedAt: sequence };
 				failure = error;
-				if (++rejected >= 2) throw error;
+				if (group !== overdue && ++rejected >= 2) throw error;
 				start = end;
 				continue;
 			}

@@ -1,6 +1,6 @@
 import { DefaultClient } from "./client";
 import { DefaultContextPublisher } from "./publisher";
-import { publishBatches, type PublishState } from "./publish-batches";
+import { publishBatches, type PublishHistory, type PublishState } from "./publish-batches";
 import { hashUnit } from "./hashing";
 import { VariantAssigner } from "./assigner";
 import { AudienceMatcher } from "./matcher";
@@ -83,7 +83,7 @@ export class Context {
 	private _publishing?: Promise<void>;
 	private _autoFlushQueued = false;
 	private _publishSequence = 0;
-	private readonly _lastRejected = new WeakMap<Exposure | GoalAchievement, number>();
+	private readonly _publishHistory = new WeakMap<Exposure | GoalAchievement, PublishHistory>();
 	private _publishTimeout?: ReturnType<typeof setTimeout>;
 	private _refreshInterval?: ReturnType<typeof setInterval>;
 
@@ -899,8 +899,9 @@ export class Context {
 		const client = this._publisher.publish === DefaultContextPublisher.prototype.publish ? this._sdk.getClient() : null;
 		const pendingExposures = this._exposures;
 		const pendingGoals = this._goals;
+		const sequence = ++this._publishSequence;
 		const states: PublishState[] = [...pendingExposures, ...pendingGoals].map((event) =>
-			this._lastRejected.get(event) ?? "pending"
+			this._publishHistory.get(event) ?? "pending"
 		);
 
 		this._pending = 0;
@@ -908,10 +909,12 @@ export class Context {
 		this._goals = [];
 
 		const onFailure = (reason: unknown) => {
+			const queued = { queuedAt: sequence };
 			const unconfirmed = (event: Exposure | GoalAchievement, index: number) => {
-				const state = states[index];
-				if (typeof state === "number") this._lastRejected.set(event, state);
-				return state !== "accepted";
+				const state = states[index]!;
+				if (state === "accepted") return false;
+				this._publishHistory.set(event, state === "pending" ? queued : state);
+				return true;
 			};
 			const exposures = pendingExposures.filter(unconfirmed);
 			const goals = pendingGoals.filter((goal, i) => unconfirmed(goal, pendingExposures.length + i));
@@ -928,7 +931,7 @@ export class Context {
 			this._publishing = publishBatches(
 				request,
 				states,
-				++this._publishSequence,
+				sequence,
 				(payload, bytes) => Promise.resolve().then(() => client.publishBatch(payload, bytes, options)),
 				(batch) => this._logEvent("publish", batch),
 			);

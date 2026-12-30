@@ -3303,6 +3303,28 @@ describe("Context", () => {
 			expect(context.pending()).toBe(9);
 		});
 
+		it.each([1, 2])("keeps goals moving when every flush adds %i rejected exposures", async (count) => {
+			const delivered: string[] = [];
+			const { context, requests } = setup((names, body) => {
+				if (body.exposures) return 413;
+				delivered.push(...names);
+				return 200;
+			});
+			for (let i = 0; i < 10; i++) {
+				const start = requests.length;
+				context.track("fresh" + i);
+				for (let j = 0; j < count; j++) context.treatment("bad" + i + "_" + j);
+				await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+				expect(requests.length - start).toBeLessThanOrEqual(33);
+				expect(delivered.length + context.pending()).toBe((i + 1) * (count + 1));
+				const due = i + 2 - count;
+				expect(delivered.slice(0, due)).toEqual(Array.from({ length: due }, (_, k) => "fresh" + k));
+			}
+			await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+			expect(delivered).toHaveLength(10);
+			expect(context.pending()).toBe(10 * count);
+		});
+
 		it("sends valid events around unserializable goals and retains the invalid goal", async () => {
 			const { context, requests } = setup(() => 200);
 			const invalid: Record<string, unknown> = {};
