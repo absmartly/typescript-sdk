@@ -82,7 +82,8 @@ export class Context {
 	private _promise?: Promise<ContextData | void>;
 	private _publishing?: Promise<void>;
 	private _autoFlushQueued = false;
-	private readonly _retryOrder = new WeakMap<Exposure | GoalAchievement, number>();
+	private _publishSequence = 0;
+	private readonly _lastRejected = new WeakMap<Exposure | GoalAchievement, number>();
 	private _publishTimeout?: ReturnType<typeof setTimeout>;
 	private _refreshInterval?: ReturnType<typeof setInterval>;
 
@@ -899,7 +900,7 @@ export class Context {
 		const pendingExposures = this._exposures;
 		const pendingGoals = this._goals;
 		const states: PublishState[] = [...pendingExposures, ...pendingGoals].map((event) =>
-			this._retryOrder.get(event) ?? "pending"
+			this._lastRejected.get(event) ?? "pending"
 		);
 
 		this._pending = 0;
@@ -909,7 +910,7 @@ export class Context {
 		const onFailure = (reason: unknown) => {
 			const unconfirmed = (event: Exposure | GoalAchievement, index: number) => {
 				const state = states[index];
-				if (typeof state === "number") this._retryOrder.set(event, state);
+				if (typeof state === "number") this._lastRejected.set(event, state);
 				return state !== "accepted";
 			};
 			const exposures = pendingExposures.filter(unconfirmed);
@@ -927,6 +928,7 @@ export class Context {
 			this._publishing = publishBatches(
 				request,
 				states,
+				++this._publishSequence,
 				(payload, bytes) => Promise.resolve().then(() => client.publishBatch(payload, bytes, options)),
 				(batch) => this._logEvent("publish", batch),
 			);

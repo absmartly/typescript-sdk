@@ -2992,6 +2992,10 @@ describe("Context", () => {
 			await vi.advanceTimersByTimeAsync(2500);
 			expect(requests).toEqual([["a"], ["a", "b", "c", "d"]]);
 			expect(context.pending()).toBe(4);
+			context.track("e");
+			await vi.advanceTimersByTimeAsync(600);
+			expect(requests[2]).toEqual(["a", "b", "c", "d", "e"]);
+			expect(context.pending()).toBe(5);
 		});
 
 		it("should not create multiple timers for multiple queued events", async () => {
@@ -3188,6 +3192,23 @@ describe("Context", () => {
 			expect(requests).toHaveLength(3);
 		});
 
+		it.each(["HTTP 413", "byte limit"])("preserves serialized values when splitting on %s", async (trigger) => {
+			const seen: number[][] = [];
+			const { context, requests } = setup((names, body) => {
+				seen.push(body.goals!.map((goal) => Number(goal.properties!.serial)));
+				return names.length > 1 ? 413 : 200;
+			});
+			let calls = 0;
+			const serial = { toJSON: () => ++calls };
+			const padding = trigger === "byte limit" ? "x".repeat(5 * mib) : "";
+			for (const name of ["a", "b"]) context.track(name, { serial, padding });
+			await expect(context.publish()).resolves.toBeUndefined();
+			expect(calls).toBe(2);
+			expect(seen).toEqual(trigger === "byte limit" ? [[1], [2]] : [[1, 2], [1], [2]]);
+			expect(requests.every((request) => request.bytes <= 9 * mib)).toBe(true);
+			expect(context.pending()).toBe(0);
+		});
+
 		it("splits an HTML 413 and only retries the rejected exposure", async () => {
 			let reject = true;
 			const { context, requests } = setup((names) => reject && names.includes("bad") ? 413 : 200);
@@ -3255,6 +3276,31 @@ describe("Context", () => {
 			for (let i = 0; i < 2; i++) await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
 			expect(requests.some((r) => r.names.join() === "ok1,ok2")).toBe(true);
 			expect(context.pending()).toBe(2);
+		});
+
+		it("retries a recovered goal as fresh goals keep exhausting the rejection budget", async () => {
+			let recovering = false;
+			const delivered: string[] = [];
+			const { context, requests } = setup((names) => {
+				if (!recovering || names.some((name) => name.startsWith("bad"))) return 413;
+				delivered.push(...names);
+				return 200;
+			});
+			context.track("bad");
+			context.track("recovered");
+			await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+			recovering = true;
+			for (let i = 0; i < 4; i++) {
+				const start = requests.length;
+				context.track("fresh" + i);
+				context.track("badA" + i);
+				context.track("badB" + i);
+				await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+				expect(requests.length - start).toBeLessThanOrEqual(33);
+				expect(delivered).toContain("fresh" + i);
+			}
+			expect(delivered.sort()).toEqual(["fresh0", "fresh1", "fresh2", "fresh3", "recovered"]);
+			expect(context.pending()).toBe(9);
 		});
 
 		it("sends valid events around unserializable goals and retains the invalid goal", async () => {
