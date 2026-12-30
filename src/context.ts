@@ -1,3 +1,6 @@
+import { DefaultClient } from "./client";
+import { DefaultContextPublisher } from "./publisher";
+import { publishBatches } from "./publish-batches";
 import { hashUnit } from "./hashing";
 import { VariantAssigner } from "./assigner";
 import { AudienceMatcher } from "./matcher";
@@ -77,6 +80,7 @@ export class Context {
 	private _attrsMapCacheSeq: number = -1;
 	private _hashes?: Record<string, string | null>;
 	private _promise?: Promise<ContextData | void>;
+	private _publishing?: Promise<void>;
 	private _publishTimeout?: ReturnType<typeof setTimeout>;
 	private _refreshInterval?: ReturnType<typeof setInterval>;
 
@@ -808,6 +812,14 @@ export class Context {
 			delete this._publishTimeout;
 		}
 
+		if (this._publishing) {
+			this._publishing.then(
+				() => this._flush(callback, requestOptions),
+				(error) => callback?.(error || new Error("Publish failed")),
+			);
+			return;
+		}
+
 		if (this._pending === 0) {
 			if (typeof callback === "function") {
 				callback();
@@ -854,37 +866,7 @@ export class Context {
 						request.attributes = allAttributes;
 					}
 
-					// Snapshot and clear synchronously before async publish.
-					// New events accumulate in fresh arrays during in-flight publish.
-					// On failure, restore the snapshot so events are retried.
-					const pendingCount = this._pending;
-					const pendingExposures = this._exposures;
-					const pendingGoals = this._goals;
-
-					this._pending = 0;
-					this._exposures = [];
-					this._goals = [];
-
-					this._publisher
-						.publish(request, this._sdk, this, requestOptions)
-						.then(() => {
-							this._logEvent("publish", request);
-
-							if (typeof callback === "function") {
-								callback();
-							}
-						})
-						.catch((e: Error) => {
-							this._pending += pendingCount;
-							this._exposures.push(...pendingExposures);
-							this._goals.push(...pendingGoals);
-
-							this._logError(e);
-
-							if (typeof callback === "function") {
-								callback(e);
-							}
-						});
+					this._publishSnapshot(request, callback, requestOptions);
 				} catch (e) {
 					this._logError(e as Error);
 
@@ -904,6 +886,56 @@ export class Context {
 				if (typeof callback === "function") {
 					callback();
 				}
+			}
+		}
+	}
+
+	private _publishSnapshot(request: PublishParams, callback?: (error?: Error) => void, options?: ClientRequestOptions) {
+		const client = this._publisher.publish === DefaultContextPublisher.prototype.publish ? this._sdk.getClient() : null;
+		const pendingExposures = this._exposures;
+		const pendingGoals = this._goals;
+		const delivered: boolean[] = [];
+
+		this._pending = 0;
+		this._exposures = [];
+		this._goals = [];
+
+		const onFailure = (reason: unknown) => {
+			const exposures = pendingExposures.filter((_, i) => !delivered[i]);
+			const goals = pendingGoals.filter((_, i) => !delivered[pendingExposures.length + i]);
+			this._pending += exposures.length + goals.length;
+			this._exposures = exposures.concat(this._exposures);
+			this._goals = goals.concat(this._goals);
+
+			const error = (reason || new Error("Publish failed")) as Error;
+			this._logError(error);
+			callback?.(error);
+		};
+
+		if (client instanceof DefaultClient && client.publish === DefaultClient.prototype.publish) {
+			this._publishing = Promise.resolve().then(() => publishBatches(
+				request,
+				(payload, bytes) => client.publishBatch(payload, bytes, options),
+				(batch, start, end) => {
+					for (let i = start; i < end; i++) delivered[i] = true;
+					this._logEvent("publish", batch);
+				},
+			));
+			this._publishing.then(() => {
+				this._publishing = undefined;
+				callback?.();
+			}, (error) => {
+				this._publishing = undefined;
+				onFailure(error);
+			});
+		} else {
+			try {
+				this._publisher.publish(request, this._sdk, this, options).then(() => {
+					this._logEvent("publish", request);
+					callback?.();
+				}, onFailure);
+			} catch (error) {
+				onFailure(error);
 			}
 		}
 	}
@@ -1034,7 +1066,7 @@ export class Context {
 					delete this._refreshInterval;
 				}
 
-				if (this.pending() > 0) {
+				if (this._publishing || this.pending() > 0) {
 					this._finalizing = new Promise<void>((resolve, reject) => {
 						this._flush((error) => {
 							this._finalizing = null;

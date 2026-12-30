@@ -4,7 +4,10 @@ import { DefaultContextPublisher } from "../publisher";
 import { DefaultContextDataProvider } from "../provider";
 import { hashUnit } from "../hashing";
 import { SDK_VERSION } from "../version";
-import type { ContextPublisher, ContextDataProvider } from "../interfaces";
+import { SDK } from "../sdk";
+import { AbortError } from "../errors";
+import type { PublishParams } from "../models";
+import type { ContextPublisher, ContextDataProvider, SDKOptions } from "../interfaces";
 
 function clone<T>(obj: T): T {
 	return JSON.parse(JSON.stringify(obj));
@@ -3069,6 +3072,150 @@ describe("Context", () => {
 			const context = new Context(sdk, { ...contextOptions, eventLogger: throwingLogger }, contextParams, getContextResponse as any);
 			context.treatment("exp_test_ab");
 			await expect(context.publish()).resolves.toBeUndefined();
+		});
+	});
+
+	describe("default publish batches", () => {
+		const mib = 1024 * 1024;
+
+		function setup(reply: (names: string[]) => number, options: SDKOptions = {}) {
+			const requests: { names: string[]; bytes: number; keepalive?: boolean }[] = [];
+			const fetchImpl: typeof fetch = async (_, init) => {
+				const json = String(init!.body);
+				const body: PublishParams = JSON.parse(json);
+				const names = [...(body.exposures ?? []), ...(body.goals ?? [])].map((event) => event.name);
+				requests.push({ names, bytes: new TextEncoder().encode(json).length, keepalive: init!.keepalive });
+				const status = reply(names);
+				return new Response(status === 200 ? "{}" : "<html>rejected</html>", { status });
+			};
+			const sdk = new SDK({
+				application: "website", environment: "test", endpoint: "https://example.test", apiKey: "test",
+				eventLogger: defaultEventLogger, fetchImpl, ...options,
+			});
+			const context = sdk.createContextWith(contextParams, {}, contextOptions);
+			return { context, requests };
+		}
+
+		it("drains an outage backlog using the UTF-8 size of the full wire body", async () => {
+			let failures = 3;
+			const { context, requests } = setup(() => failures-- > 0 ? 401 : 200);
+			context.attribute("shared", "界".repeat(400000));
+			const value = '😄"'.repeat(500000);
+			for (const name of ["a", "b", "c"]) {
+				context.track(name, { value });
+				await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+			}
+			expect(context.pending()).toBe(3);
+			context.track("d", { value });
+			await context.publish();
+			expect(requests.map((r) => r.names)).toEqual([["a"], ["a", "b"], ["a", "b"], ["a", "b"], ["c", "d"]]);
+			expect(requests.every((r) => r.bytes <= 9 * mib && r.keepalive === false)).toBe(true);
+			expect(context.pending()).toBe(0);
+		});
+
+		it("counts exposures and goals after unit fanout and restores only the failed tail before new goals", async () => {
+			const statuses = [200, 401, 200];
+			const { context, requests } = setup(() => statuses.shift()!);
+			context.treatment("experiment");
+			for (let i = 0; i < 4501; i++) context.track(String(i));
+			const publishing = context.publish();
+			context.track("new");
+			const finalizing = context.finalize();
+			await Promise.all([
+				expect(publishing).rejects.toThrow("<html>rejected</html>"),
+				expect(finalizing).rejects.toThrow("<html>rejected</html>"),
+			]);
+			expect(context.isFinalized()).toBe(false);
+			expect(context.pending()).toBe(3);
+			await context.finalize();
+			expect(requests.map((r) => r.names)).toEqual([
+				["experiment", ...Array.from({ length: 4499 }, (_, i) => String(i))],
+				["4499", "4500"], ["4499", "4500", "new"],
+			]);
+			expect(context.pending()).toBe(0);
+			expect(context.isFinalized()).toBe(true);
+		});
+
+		it("sends a 10 MiB single event, retains one byte over and delivers later goals", async () => {
+			const { context, requests } = setup(() => 200);
+			context.track("a", { value: "" });
+			await context.publish();
+			const size = 10 * mib - requests[0]!.bytes;
+			context.track("b", { value: "x".repeat(size) });
+			context.track("c", { value: "x".repeat(size + 1) });
+			context.track("d");
+			await expect(context.publish()).rejects.toThrow("size limit");
+			expect(requests.map((r) => r.names)).toEqual([["a"], ["b"], ["d"]]);
+			expect(requests[1]!.bytes).toBe(10 * mib);
+			expect(context.pending()).toBe(1);
+			await expect(context.publish()).rejects.toThrow("size limit");
+			expect(requests).toHaveLength(3);
+		});
+
+		it("splits an HTML 413 and only retries the rejected exposure", async () => {
+			let reject = true;
+			const { context, requests } = setup((names) => reject && names.includes("bad") ? 413 : 200);
+			context.treatment("bad");
+			context.treatment("good");
+			context.track("later");
+			await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+			expect(context.pending()).toBe(1);
+			reject = false;
+			await context.publish();
+			expect(requests.map((r) => r.names)).toEqual([
+				["bad", "good", "later"], ["bad", "good"], ["bad"], ["good"], ["later"], ["bad"],
+			]);
+			const logged = defaultEventLogger.mock.calls.filter(([, name]) => name === "publish");
+			expect(logged.map(([, , body]) => (body.exposures ?? body.goals)[0].name)).toEqual(["good", "later", "bad"]);
+			expect(context.pending()).toBe(0);
+		});
+
+		it("bounds consecutive single-event 413s and leaves the rest available for retry", async () => {
+			let status = 413;
+			const { context, requests } = setup(() => status);
+			for (const name of ["a", "b", "c", "d"]) context.track(name);
+			await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+			expect(context.pending()).toBe(4);
+			status = 200;
+			await context.publish();
+			expect(requests.map((r) => r.names)).toEqual([
+				["a", "b", "c", "d"], ["a", "b"], ["a"], ["b"], ["a", "b", "c", "d"],
+			]);
+		});
+
+		it("retains the unsent tail when the caller aborts between requests", async () => {
+			const controller = new AbortController();
+			const { context, requests } = setup(() => {
+				controller.abort();
+				return 200;
+			});
+			for (let i = 0; i < 4501; i++) context.track(String(i));
+			await expect(context.publish({ path: "/context", signal: controller.signal })).rejects.toThrow(AbortError);
+			expect(requests).toHaveLength(1);
+			expect(context.pending()).toBe(1);
+			await context.publish();
+			expect(requests[1]!.names).toEqual(["4500"]);
+		});
+
+		it("retains the whole snapshot when shared attributes alone are too large", async () => {
+			const { context, requests } = setup(() => 200);
+			context.attribute("data", "x".repeat(10 * mib));
+			context.track("a");
+			context.track("b");
+			await expect(context.publish()).rejects.toThrow("metadata");
+			expect(requests).toHaveLength(0);
+			expect(context.pending()).toBe(2);
+		});
+
+		it.each(["publisher", "client"])("keeps the custom %s contract for large snapshots", async (kind) => {
+			const publish = vi.fn().mockResolvedValue({});
+			const options = kind === "publisher" ? { publisher: { publish } } : { client: { ...client, getContext: vi.fn(), publish } };
+			const { context, requests } = setup(() => 200, options);
+			for (let i = 0; i < 4501; i++) context.track(String(i));
+			await context.publish();
+			expect(requests).toHaveLength(0);
+			expect(publish).toHaveBeenCalledTimes(1);
+			expect(publish.mock.calls[0]![0].goals).toHaveLength(4501);
 		});
 	});
 
