@@ -3012,6 +3012,77 @@ describe("Context", () => {
 			expect(context.pending()).toBe(5);
 		});
 
+		it.each(["before", "during"])("retires the automatic flush due %s finalize when the next send is cancelled", async (timing) => {
+			const controller = new AbortController();
+			const options = { path: "/context", signal: controller.signal };
+			const requests: string[][] = [];
+			let release!: () => void;
+			const gate = new Promise<void>((resolve) => { release = resolve; });
+			const sdk = new SDK({
+				application: "website", environment: "test", endpoint: "https://example.test", apiKey: "test",
+				eventLogger: defaultEventLogger,
+				fetchImpl: async (_, init) => {
+					const body: PublishParams = JSON.parse(String(init!.body));
+					requests.push(body.goals!.map((goal) => goal.name));
+					if (requests.length === 1) {
+						await gate;
+						controller.abort();
+					}
+					return new Response("{}");
+				},
+			});
+			const context = sdk.createContextWith(contextParams, {}, { publishDelay: 100, refreshPeriod: 0 });
+			const toJSON = vi.fn(() => {
+				context.track("second");
+				return 1;
+			});
+			context.track("first", { value: { toJSON } });
+			const first = timing === "before" ? context.publish() : context.finalize(options);
+			await vi.advanceTimersByTimeAsync(160);
+			expect(requests).toEqual([["first"]]);
+			const finalizing = timing === "before" ? context.finalize(options) : first;
+			release();
+			await expect(finalizing).rejects.toThrow(AbortError);
+			if (timing === "before") await first;
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(requests).toEqual([["first"]]);
+			expect(context.pending()).toBe(1);
+			expect(context.isFinalized()).toBe(false);
+			await context.finalize();
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(requests).toEqual([["first"], ["second"]]);
+			expect(toJSON).toHaveBeenCalledTimes(1);
+			expect(context.pending()).toBe(0);
+			expect(context.isFinalized()).toBe(true);
+		});
+
+		it("resumes automatic publishing on new tracking after a failed finalize", async () => {
+			const requests: string[][] = [];
+			const sdk = new SDK({
+				application: "website", environment: "test", endpoint: "https://example.test", apiKey: "test",
+				eventLogger: defaultEventLogger,
+				fetchImpl: async (_, init) => {
+					const body: PublishParams = JSON.parse(String(init!.body));
+					requests.push(body.goals!.map((goal) => goal.name));
+					return requests.length === 1 ? new Response("outage", { status: 401 }) : new Response("{}");
+				},
+			});
+			const context = sdk.createContextWith(contextParams, {}, { publishDelay: 100, refreshPeriod: 0 });
+			const toJSON = vi.fn(() => 1).mockImplementationOnce(() => {
+				context.track("second");
+				return 1;
+			});
+			context.track("first", { value: { toJSON } });
+			await expect(context.finalize()).rejects.toThrow("outage");
+			await vi.advanceTimersByTimeAsync(100);
+			expect(requests).toEqual([["first"]]);
+			expect(context.pending()).toBe(2);
+			context.track("third");
+			await vi.advanceTimersByTimeAsync(100);
+			expect(requests).toEqual([["first"], ["first", "second", "third"]]);
+			expect(context.pending()).toBe(0);
+		});
+
 		it("should not create multiple timers for multiple queued events", async () => {
 			const options = { publishDelay: 100, refreshPeriod: 0 };
 			(publisher.publish as ReturnType<typeof vi.fn>).mockReturnValue(Promise.resolve());

@@ -97,7 +97,7 @@ export class Context {
 	private _hashes?: Record<string, string | null>;
 	private _promise?: Promise<ContextData | void>;
 	private _publishing?: PublishSlot;
-	private _autoFlushQueued = false;
+	private _autoFlushQueued: Promise<void> | null = null;
 	private _publishSequence = 0;
 	private readonly _publishHistory = new WeakMap<Exposure | GoalAchievement, PublishHistory>();
 	private _publishTimeout?: ReturnType<typeof setTimeout>;
@@ -791,7 +791,7 @@ export class Context {
 	}
 
 	private _setTimeout() {
-		if (this.isReady()) {
+		if (this.isReady() && !this._finalizing) {
 			if (!this._autoFlushQueued && this._publishTimeout === undefined && this._opts.publishDelay >= 0) {
 				this._publishTimeout = setTimeout(() => {
 					this._flush();
@@ -832,9 +832,11 @@ export class Context {
 		}
 
 		if (this._publishing && !callback) {
-			this._autoFlushQueued = true;
-			this._publishing.done.then(() => {
-				this._autoFlushQueued = false;
+			const queued = this._publishing.done;
+			this._autoFlushQueued = queued;
+			queued.then(() => {
+				if (this._autoFlushQueued !== queued) return;
+				this._autoFlushQueued = null;
 				this._flush();
 			});
 			return;
@@ -1137,6 +1139,7 @@ export class Context {
 	private _finalize(requestOptions?: ClientRequestOptions) {
 		if (!this._finalized) {
 			if (!this._finalizing) {
+				this._autoFlushQueued = null;
 				if (this._refreshInterval !== undefined) {
 					clearInterval(this._refreshInterval);
 					delete this._refreshInterval;
