@@ -272,6 +272,10 @@ await context.publish();
 window.location = "https://www.absmartly.com";
 ```
 
+The built-in publisher and client send pending events sequentially in batches of up to 9 MiB of UTF-8 JSON and 9,000 messages after counting each unit. A single event may use up to 10 MiB including shared attributes. The SDK splits a batch if the collector responds with HTTP 413.
+
+If a single event is too large, the SDK keeps it pending and tries later events. After the first HTTP 413, the SDK makes at most 32 additional logical batch sends in that flush. The HTTP client retries transient errors such as HTTP 503 separately, so the number of HTTP requests can be higher. The next flush tries outstanding events in queue order before retrying individually rejected events. If a rejected event missed a retry, the SDK can try one overdue event first. Two consecutive single-event HTTP 413 responses stop the flush, excluding that one early retry. If any events remain unconfirmed, `publish()` rejects. Retry on the same context to send the remaining events. Events are held in memory, and a lost response can result in duplicate delivery.
+
 #### Finalizing
 The `finalize()` method will ensure all events have been published to the A/B Smartly collector, like `publish()`, and will also "seal" the context, throwing an error if any method that could generate an event is called.
 ```typescript
@@ -329,7 +333,7 @@ Currently, the SDK logs the following events:
 | `"error"` | `Context` receives an error | error object thrown |
 | `"ready"` | `Context` turns ready | data used to initialize the context |
 | `"refresh"` | `Context.refresh()` method succeeds | data used to refresh the context |
-| `"publish"` | `Context.publish()` method succeeds | data sent to the A/B Smartly event collector |
+| `"publish"` | Each successful publish request | data sent in that request |
 | `"exposure"` | `Context.treatment()` method succeeds on first exposure | exposure data enqueued for publishing |
 | `"goal"` | `Context.track()` method succeeds | goal data enqueued for publishing |
 | `"finalize"` | `Context.finalize()` method succeeds the first time | undefined |

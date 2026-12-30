@@ -1,3 +1,4 @@
+import { PublishSizeError } from "./publish-batches";
 import { AbortError, RetryError, TimeoutError } from "./errors";
 import type { ApplicationObject, ContextData, PublishParams } from "./models";
 import type { ContextParams } from "./interfaces";
@@ -80,7 +81,16 @@ export class DefaultClient implements Client {
 		return this.put({ ...options, path: "/context", body });
 	}
 
+	publishBatch(payload: string, bytes: number, options?: ClientRequestOptions): Promise<unknown> {
+		if (options?.signal?.aborted) return Promise.reject(new AbortError());
+		return this._request({ ...options, path: "/context", method: "PUT", auth: true }, payload, bytes);
+	}
+
 	request(options: ClientRequestOptions): Promise<unknown> {
+		return this._request(options);
+	}
+
+	private _request(options: ClientRequestOptions, payload?: string, bytes = 0): Promise<unknown> {
 		let url = `${this._opts.endpoint}${options.path}`;
 		if (options.query) {
 			const keys = Object.keys(options.query);
@@ -97,9 +107,9 @@ export class DefaultClient implements Client {
 		const tryOnce = (): Promise<unknown> => {
 			const opts: RequestInit = {
 				method: options.method,
-				body: options.body !== undefined ? JSON.stringify(options.body, null, 0) : undefined,
+				body: payload ?? JSON.stringify(options.body),
 				signal: controller.signal,
-				keepalive: this._opts.keepalive,
+				keepalive: this._opts.keepalive && bytes <= 65536,
 			};
 
 			if (options.auth) {
@@ -115,6 +125,11 @@ export class DefaultClient implements Client {
 
 			return this._fetchImpl(url, opts).then((response: Response) => {
 				if (!response.ok) {
+					if (payload !== undefined && response.status === 413) {
+						return response.text().catch(() => "").then((text) => {
+							throw new PublishSizeError(text || response.statusText);
+						});
+					}
 					const bail = response.status >= 400 && response.status < 500;
 					return response.text().then((text: string) => {
 						const error: Error & { _bail?: boolean } = new Error(
@@ -150,6 +165,7 @@ export class DefaultClient implements Client {
 			delete tryWith.timedout;
 
 			return tryOnce().catch((reason: Error & { _bail?: boolean }) => {
+				if (reason instanceof PublishSizeError) throw reason;
 				if (reason._bail || retries <= 0) throw new Error(reason.message);
 				if (tries >= retries) throw new RetryError(tries, reason, url);
 				if (waited >= timeout || reason.name === "AbortError") {

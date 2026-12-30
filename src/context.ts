@@ -1,3 +1,6 @@
+import { DefaultClient } from "./client";
+import { DefaultContextPublisher } from "./publisher";
+import { publishBatches, PublishSnapshots, type FinalizeAttributes, type PublishHistory, type PublishState } from "./publish-batches";
 import { hashUnit } from "./hashing";
 import { VariantAssigner } from "./assigner";
 import { AudienceMatcher } from "./matcher";
@@ -49,6 +52,22 @@ type ContextOptionsInternal = {
 	includeSystemAttributes?: boolean;
 };
 
+type PublishSlot = {
+	done: Promise<void>;
+	snapshots: PublishSnapshots;
+	retry?: { exposures: Exposure[]; goals: GoalAchievement[] };
+};
+
+function deferred() {
+	let resolve!: () => void;
+	let reject!: (error: unknown) => void;
+	const promise = new Promise<void>((onSuccess, onFailure) => {
+		resolve = onSuccess;
+		reject = onFailure;
+	});
+	return { promise, resolve, reject };
+}
+
 export class Context {
 	private readonly _assigners: Record<string, VariantAssigner>;
 	private readonly _attrs: Attribute[];
@@ -66,7 +85,7 @@ export class Context {
 	private _failed: boolean;
 	private _failedError: Error | null = null;
 	private _finalized: boolean;
-	private _finalizing: Promise<void> | null = null;
+	private _finalizing: { promise: Promise<void>; sealed: boolean; attributes: FinalizeAttributes } | null = null;
 	private _goals: GoalAchievement[];
 	private _index!: Record<string, Experiment>;
 	private _indexVariables!: Record<string, Experiment[]>;
@@ -77,6 +96,10 @@ export class Context {
 	private _attrsMapCacheSeq: number = -1;
 	private _hashes?: Record<string, string | null>;
 	private _promise?: Promise<ContextData | void>;
+	private _publishing?: PublishSlot;
+	private _autoFlushQueued: Promise<void> | null = null;
+	private _publishSequence = 0;
+	private readonly _publishHistory = new WeakMap<Exposure | GoalAchievement, PublishHistory>();
 	private _publishTimeout?: ReturnType<typeof setTimeout>;
 	private _refreshInterval?: ReturnType<typeof setInterval>;
 
@@ -135,7 +158,7 @@ export class Context {
 	}
 
 	isFinalizing() {
-		return !this._finalized && this._finalizing != null;
+		return this._finalizing?.sealed === true;
 	}
 
 	isFinalized() {
@@ -768,8 +791,8 @@ export class Context {
 	}
 
 	private _setTimeout() {
-		if (this.isReady()) {
-			if (this._publishTimeout === undefined && this._opts.publishDelay >= 0) {
+		if (this.isReady() && !this._finalizing) {
+			if (!this._autoFlushQueued && this._publishTimeout === undefined && this._opts.publishDelay >= 0) {
 				this._publishTimeout = setTimeout(() => {
 					this._flush();
 				}, this._opts.publishDelay);
@@ -803,12 +826,22 @@ export class Context {
 	}
 
 	private _flush(callback?: (error?: Error) => void, requestOptions?: ClientRequestOptions) {
+		this._autoFlushQueued = null;
 		if (this._publishTimeout !== undefined) {
 			clearTimeout(this._publishTimeout);
 			delete this._publishTimeout;
 		}
 
-		if (this._pending === 0) {
+		if (this._publishing && !callback) {
+			const queued = this._publishing.done;
+			this._autoFlushQueued = queued;
+			queued.then(() => {
+				if (this._autoFlushQueued === queued) this._flush();
+			});
+			return;
+		}
+
+		if (this._pending === 0 && !this._publishing) {
 			if (typeof callback === "function") {
 				callback();
 			}
@@ -854,37 +887,7 @@ export class Context {
 						request.attributes = allAttributes;
 					}
 
-					// Snapshot and clear synchronously before async publish.
-					// New events accumulate in fresh arrays during in-flight publish.
-					// On failure, restore the snapshot so events are retried.
-					const pendingCount = this._pending;
-					const pendingExposures = this._exposures;
-					const pendingGoals = this._goals;
-
-					this._pending = 0;
-					this._exposures = [];
-					this._goals = [];
-
-					this._publisher
-						.publish(request, this._sdk, this, requestOptions)
-						.then(() => {
-							this._logEvent("publish", request);
-
-							if (typeof callback === "function") {
-								callback();
-							}
-						})
-						.catch((e: Error) => {
-							this._pending += pendingCount;
-							this._exposures.push(...pendingExposures);
-							this._goals.push(...pendingGoals);
-
-							this._logError(e);
-
-							if (typeof callback === "function") {
-								callback(e);
-							}
-						});
+					this._publishSnapshot(request, callback, requestOptions);
 				} catch (e) {
 					this._logError(e as Error);
 
@@ -904,6 +907,112 @@ export class Context {
 				if (typeof callback === "function") {
 					callback();
 				}
+			}
+		}
+	}
+
+	private _publishSnapshot(request: PublishParams, callback?: (error?: Error) => void, options?: ClientRequestOptions) {
+		const client = this._publisher.publish === DefaultContextPublisher.prototype.publish ? this._sdk.getClient() : null;
+		const batchClient = client instanceof DefaultClient &&
+			client.publish === DefaultClient.prototype.publish &&
+			client.put === DefaultClient.prototype.put &&
+			client.request === DefaultClient.prototype.request ? client : null;
+		let pendingExposures = this._exposures;
+		let pendingGoals = this._goals;
+		const sequence = ++this._publishSequence;
+		const history = (event: Exposure | GoalAchievement): PublishState => this._publishHistory.get(event) ?? "pending";
+		let states = [...pendingExposures, ...pendingGoals].map(history);
+
+		this._pending = 0;
+		this._exposures = [];
+		this._goals = [];
+
+		const onFailure = (reason: unknown, slot?: PublishSlot) => {
+			const queued = { queuedAt: sequence };
+			const unconfirmed = (event: Exposure | GoalAchievement, index: number) => {
+				const state = states[index]!;
+				if (state === "accepted") return false;
+				this._publishHistory.set(event, state === "pending" ? queued : state);
+				return true;
+			};
+			const exposures = (slot ? request.exposures ?? [] : pendingExposures).filter(unconfirmed);
+			const goals = (slot ? request.goals ?? [] : pendingGoals).filter((goal, i) => unconfirmed(goal, pendingExposures.length + i));
+			if (slot) {
+				slot.retry = { exposures, goals };
+			} else {
+				this._pending += exposures.length + goals.length;
+				this._exposures = exposures.concat(this._exposures);
+				this._goals = goals.concat(this._goals);
+			}
+
+			const error = (reason || new Error("Publish failed")) as Error;
+			this._logError(error);
+			callback?.(error);
+		};
+
+		const capture = <T>(serialize: () => T) => {
+			const finalizing = this._finalizing;
+			if (!finalizing?.sealed) return serialize();
+			finalizing.sealed = false;
+			try {
+				return serialize();
+			} finally {
+				finalizing.sealed = true;
+			}
+		};
+
+		if (batchClient) {
+			const previous = this._publishing;
+			const publishing = deferred();
+			const slot: PublishSlot = {
+				done: publishing.promise,
+				snapshots: previous?.snapshots ?? new PublishSnapshots(),
+			};
+			this._publishing = slot;
+
+			const send = async () => {
+				const attributes = this._finalizing?.sealed ? this._finalizing.attributes : undefined;
+				const snapshot = capture(() => slot.snapshots.capture(request, attributes));
+				if (previous) {
+					await previous.done;
+					if (previous.retry) {
+						const { exposures, goals } = previous.retry;
+						pendingExposures = exposures.concat(pendingExposures);
+						pendingGoals = goals.concat(pendingGoals);
+						request.exposures = exposures.concat(request.exposures ?? []);
+						request.goals = goals.concat(request.goals ?? []);
+						states = [...pendingExposures, ...pendingGoals].map(history);
+					}
+				}
+				if (!states.length) return;
+				await publishBatches(
+					request,
+					states,
+					sequence,
+					(payload, bytes) => batchClient.publishBatch(payload, bytes, options),
+					(batch) => this._logEvent("publish", batch),
+					snapshot,
+				);
+			};
+
+			send().then(() => {
+				if (this._publishing === slot) this._publishing = undefined;
+				publishing.resolve();
+				callback?.();
+			}, (error) => {
+				const queued = this._publishing !== slot;
+				if (!queued) this._publishing = undefined;
+				publishing.resolve();
+				onFailure(error, queued ? slot : undefined);
+			});
+		} else {
+			try {
+				Promise.resolve(capture(() => this._publisher.publish(request, this._sdk, this, options))).then(() => {
+					this._logEvent("publish", request);
+					callback?.();
+				}, onFailure);
+			} catch (error) {
+				onFailure(error);
 			}
 		}
 	}
@@ -1034,22 +1143,27 @@ export class Context {
 					delete this._refreshInterval;
 				}
 
-				if (this.pending() > 0) {
-					this._finalizing = new Promise<void>((resolve, reject) => {
-						this._flush((error) => {
-							this._finalizing = null;
+				if (this._publishing || this.pending() > 0) {
+					const finalizing = { ...deferred(), sealed: true, attributes: [] };
+					this._finalizing = finalizing;
+					const finish = (error?: Error) => {
+						if (!error && (this.pending() > 0 || this._publishing)) {
+							this._flush(finish, requestOptions);
+							return;
+						}
+						this._finalizing = null;
 
-							if (error) {
-								reject(error);
-							} else {
-								this._finalized = true;
-								this._logEvent("finalize");
-								resolve();
-							}
-						}, requestOptions);
-					});
+						if (error) {
+							finalizing.reject(error);
+						} else {
+							this._finalized = true;
+							this._logEvent("finalize");
+							finalizing.resolve();
+						}
+					};
+					this._flush(finish, requestOptions);
 
-					return this._finalizing;
+					return finalizing.promise;
 				}
 
 				this._finalized = true;
@@ -1058,7 +1172,7 @@ export class Context {
 				return Promise.resolve();
 			}
 
-			return this._finalizing;
+			return this._finalizing.promise;
 		}
 
 		return Promise.resolve();
