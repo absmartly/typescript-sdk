@@ -3012,6 +3012,44 @@ describe("Context", () => {
 			expect(context.pending()).toBe(5);
 		});
 
+		it.each(["explicit", "automatic"])("keeps a cancelled publish pending until a new %s retry", async (retry) => {
+			const controller = new AbortController();
+			const requests: string[][] = [];
+			let release!: () => void;
+			const gate = new Promise<void>((resolve) => { release = resolve; });
+			const sdk = new SDK({
+				application: "website", environment: "test", endpoint: "https://example.test", apiKey: "test",
+				eventLogger: defaultEventLogger,
+				fetchImpl: async (_, init) => {
+					const body: PublishParams = JSON.parse(String(init!.body));
+					requests.push(body.goals!.map((goal) => goal.name));
+					if (requests.length === 1) await gate;
+					return new Response("{}");
+				},
+			});
+			const context = sdk.createContextWith(contextParams, {}, { publishDelay: 100, refreshPeriod: 0 });
+			context.track("one");
+			const first = context.publish();
+			context.track("two");
+			await vi.advanceTimersByTimeAsync(150);
+			expect(requests).toEqual([["one"]]);
+			context.track("three");
+			const next = context.publish({ path: "/context", signal: controller.signal });
+			controller.abort();
+			if (retry === "automatic") context.track("four");
+			release();
+			await first;
+			await expect(next).rejects.toThrow(AbortError);
+			await vi.advanceTimersByTimeAsync(retry === "automatic" ? 99 : 1000);
+			expect(requests).toEqual([["one"]]);
+			expect(context.pending()).toBe(retry === "automatic" ? 3 : 2);
+			if (retry === "automatic") await vi.advanceTimersByTimeAsync(1);
+			else await context.publish();
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(requests).toEqual([["one"], retry === "automatic" ? ["two", "three", "four"] : ["two", "three"]]);
+			expect(context.pending()).toBe(0);
+		});
+
 		it.each(["before", "during"])("retires the automatic flush due %s finalize when the next send is cancelled", async (timing) => {
 			const controller = new AbortController();
 			const options = { path: "/context", signal: controller.signal };

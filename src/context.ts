@@ -826,6 +826,7 @@ export class Context {
 	}
 
 	private _flush(callback?: (error?: Error) => void, requestOptions?: ClientRequestOptions) {
+		this._autoFlushQueued = null;
 		if (this._publishTimeout !== undefined) {
 			clearTimeout(this._publishTimeout);
 			delete this._publishTimeout;
@@ -835,9 +836,7 @@ export class Context {
 			const queued = this._publishing.done;
 			this._autoFlushQueued = queued;
 			queued.then(() => {
-				if (this._autoFlushQueued !== queued) return;
-				this._autoFlushQueued = null;
-				this._flush();
+				if (this._autoFlushQueued === queued) this._flush();
 			});
 			return;
 		}
@@ -1139,7 +1138,6 @@ export class Context {
 	private _finalize(requestOptions?: ClientRequestOptions) {
 		if (!this._finalized) {
 			if (!this._finalizing) {
-				this._autoFlushQueued = null;
 				if (this._refreshInterval !== undefined) {
 					clearInterval(this._refreshInterval);
 					delete this._refreshInterval;
