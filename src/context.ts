@@ -1,6 +1,6 @@
 import { DefaultClient } from "./client";
 import { DefaultContextPublisher } from "./publisher";
-import { publishBatches, snapshotPublish, type EventSnapshots, type PublishHistory, type PublishState } from "./publish-batches";
+import { publishBatches, PublishSnapshots, type PublishHistory, type PublishState } from "./publish-batches";
 import { hashUnit } from "./hashing";
 import { VariantAssigner } from "./assigner";
 import { AudienceMatcher } from "./matcher";
@@ -54,7 +54,7 @@ type ContextOptionsInternal = {
 
 type PublishSlot = {
 	done: Promise<void>;
-	events: EventSnapshots;
+	snapshots: PublishSnapshots;
 	retry?: { exposures: Exposure[]; goals: GoalAchievement[] };
 };
 
@@ -952,11 +952,11 @@ export class Context {
 		if (batchClient) {
 			const previous = this._publishing;
 			const publishing = deferred();
-			const slot: PublishSlot = { done: publishing.promise, events: previous?.events ?? new WeakMap() };
+			const slot: PublishSlot = { done: publishing.promise, snapshots: previous?.snapshots ?? new PublishSnapshots() };
 			this._publishing = slot;
 
 			const send = async () => {
-				const snapshot = states.length ? snapshotPublish(request, slot.events) : undefined;
+				const snapshot = slot.snapshots.capture(request);
 				if (previous) {
 					await previous.done;
 					if (previous.retry) {
@@ -975,7 +975,7 @@ export class Context {
 					sequence,
 					(payload, bytes) => batchClient.publishBatch(payload, bytes, options),
 					(batch) => this._logEvent("publish", batch),
-					snapshot ?? snapshotPublish(request, slot.events),
+					snapshot,
 				);
 			};
 
@@ -1142,7 +1142,7 @@ export class Context {
 						}
 					};
 					this._flush((error) => {
-						if (!error && this.pending() > 0) this._flush(finish, requestOptions);
+						if (!error && (this._publishing || this.pending() > 0)) this._flush(finish, requestOptions);
 						else finish(error);
 					}, requestOptions);
 					finalizing.sealed = true;

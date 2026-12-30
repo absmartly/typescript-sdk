@@ -3406,6 +3406,42 @@ describe("Context", () => {
 			expect(context.pending()).toBe(0);
 		});
 
+		it.each(["publish", "finalize"] as const)("snapshots attributes for an empty queued %s that retries a goal", async (method) => {
+			const seen: PublishParams[] = [];
+			const { context } = setup((_, body) => {
+				seen.push(body);
+				return seen.length === 1 ? 401 : 200;
+			});
+			const cart = { items: [1, 2] };
+			const toJSON = vi.fn(() => cart.items.length);
+			context.attribute("cart", cart);
+			context.track("buy", { cart, count: { toJSON } });
+			const first = context.publish();
+			cart.items.push(3);
+			const next = context[method]();
+			cart.items.length = 0;
+			await Promise.all([expect(first).rejects.toThrow("<html>rejected</html>"), next]);
+			expect(seen.map((body) => body.attributes!.find((item) => item.name === "cart")!.value))
+				.toEqual([{ items: [1, 2] }, { items: [1, 2, 3] }]);
+			expect(seen.map((body) => body.goals![0]!.properties)).toEqual([
+				{ cart: { items: [1, 2] }, count: 2 }, { cart: { items: [1, 2] }, count: 2 },
+			]);
+			expect(toJSON).toHaveBeenCalledTimes(1);
+			expect(context.pending()).toBe(0);
+			expect(context.isFinalized()).toBe(method === "finalize");
+		});
+
+		it("retries failed exposures ahead of exposures from a queued publish", async () => {
+			const statuses = [401, 200];
+			const { context, requests } = setup(() => statuses.shift()!);
+			context.treatment("first");
+			const first = context.publish();
+			context.treatment("second");
+			await Promise.all([expect(first).rejects.toThrow("<html>rejected</html>"), context.publish()]);
+			expect(requests.map((request) => request.names)).toEqual([["first"], ["first", "second"]]);
+			expect(context.pending()).toBe(0);
+		});
+
 		it("lets a metadata serializer queue an empty publish without serializing recursively", async () => {
 			const { context, requests } = setup(() => 200);
 			let nested: Promise<void> | undefined;
@@ -3419,6 +3455,31 @@ describe("Context", () => {
 			await nested;
 			expect(requests.map((request) => request.names)).toEqual([["first"]]);
 			expect(toJSON).toHaveBeenCalledTimes(1);
+		});
+
+		it("shares the attribute being serialized with a reentrant retry", async () => {
+			const seen: PublishParams[] = [];
+			const { context } = setup((_, body) => {
+				seen.push(body);
+				return seen.length === 1 ? 401 : 200;
+			});
+			let nested: Promise<void> | undefined;
+			const cart = { items: [1, 2] };
+			const toJSON = vi.fn(() => {
+				context.track("second", { cart });
+				nested = context.publish();
+				return cart;
+			});
+			context.attribute("shared", { toJSON });
+			context.track("first");
+			const first = context.publish();
+			cart.items.length = 0;
+			await Promise.all([expect(first).rejects.toThrow("<html>rejected</html>"), nested]);
+			expect(toJSON).toHaveBeenCalledTimes(1);
+			expect(seen.map((body) => body.goals!.map((goal) => goal.name))).toEqual([["first"], ["first", "second"]]);
+			expect(seen[1]!.goals![1]!.properties).toEqual({ cart: { items: [1, 2] } });
+			expect(seen[1]!.attributes!.find((item) => item.name === "shared")!.value).toEqual({ items: [1, 2] });
+			expect(context.pending()).toBe(0);
 		});
 
 		it("restores both snapshots when queued metadata cannot be serialized after a failed send", async () => {
@@ -3608,6 +3669,43 @@ describe("Context", () => {
 			expect(toJSON).toHaveBeenCalledTimes(1);
 			expect(context.pending()).toBe(status === 200 ? 0 : 1);
 			expect(context.isFinalized()).toBe(status === 200);
+		});
+
+		it("waits for a publish started by a finalize serializer and leaves failed retries accessible", async () => {
+			const statuses = [200, 401, 401, 200];
+			const { context, requests } = setup(() => statuses.shift()!);
+			let nested: Promise<unknown> | undefined;
+			const toJSON = () => {
+				context.track("second");
+				nested = expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+				return 1;
+			};
+			context.track("first", { value: { toJSON } });
+			const finalizing = context.finalize();
+			await Promise.all([nested, expect(finalizing).rejects.toThrow("<html>rejected</html>")]);
+			expect(context.isFinalized()).toBe(false);
+			expect(context.pending()).toBe(1);
+			await context.finalize();
+			expect(requests.map((r) => r.names)).toEqual([["first"], ["second"], ["second"], ["second"]]);
+			expect(context.pending()).toBe(0);
+			expect(context.isFinalized()).toBe(true);
+		});
+
+		it("forwards the abort signal when finalize flushes a serializer's new goal", async () => {
+			const controller = new AbortController();
+			const { context, requests } = setup(() => {
+				controller.abort();
+				return 200;
+			});
+			const toJSON = () => {
+				context.track("second");
+				return 1;
+			};
+			context.track("first", { value: { toJSON } });
+			await expect(context.finalize({ path: "/context", signal: controller.signal })).rejects.toThrow(AbortError);
+			expect(requests.map((r) => r.names)).toEqual([["first"]]);
+			expect(context.pending()).toBe(1);
+			expect(context.isFinalized()).toBe(false);
 		});
 
 		it("uses an overridden publish on a default client", async () => {

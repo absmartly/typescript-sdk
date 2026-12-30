@@ -38,20 +38,32 @@ function encodeEvent(event: object) {
 	}
 }
 
-export type EventSnapshots = WeakMap<object, ReturnType<typeof encodeEvent>>;
+type PublishSnapshot = {
+	events: WeakMap<object, ReturnType<typeof encodeEvent>>;
+	envelope: string;
+	error?: unknown;
+};
 
-export function snapshotPublish(request: PublishParams, events: EventSnapshots = new WeakMap()) {
-	const { exposures = [], goals = [], ...metadata } = request;
-	for (const event of exposures) {
-		if (!events.has(event)) events.set(event, encodeEvent(event));
-	}
-	for (const event of goals) {
-		if (!events.has(event)) events.set(event, encodeEvent(event));
-	}
-	try {
-		return { envelope: JSON.stringify(metadata).slice(0, -1), events };
-	} catch (error) {
-		return { error: error || new Error("Cannot serialize publish metadata") };
+export class PublishSnapshots {
+	private readonly events: PublishSnapshot["events"] = new WeakMap();
+	private encodingMetadata?: PublishSnapshot;
+
+	capture(request: PublishParams): PublishSnapshot {
+		const { exposures = [], goals = [], ...metadata } = request;
+		for (const event of exposures) this.events.set(event, encodeEvent(event));
+		for (const event of goals) this.events.set(event, encodeEvent(event));
+		if (this.encodingMetadata) return this.encodingMetadata;
+
+		const snapshot: PublishSnapshot = { events: this.events, envelope: "" };
+		this.encodingMetadata = snapshot;
+		try {
+			snapshot.envelope = JSON.stringify(metadata).slice(0, -1);
+		} catch (error) {
+			snapshot.error = error || new Error("Cannot serialize publish metadata");
+		} finally {
+			this.encodingMetadata = undefined;
+		}
+		return snapshot;
 	}
 }
 
@@ -61,7 +73,7 @@ export async function publishBatches(
 	sequence: number,
 	send: (payload: string, bytes: number) => Promise<unknown>,
 	accepted: (batch: PublishParams) => void,
-	snapshot = snapshotPublish(request),
+	snapshot = new PublishSnapshots().capture(request),
 ): Promise<void> {
 	const { exposures = [], goals = [], ...metadata } = request;
 	const limit = Math.floor(MAX_MESSAGES / Math.max(1, request.units.length));
