@@ -5,7 +5,7 @@ const MAX_BYTES = 10 * 1024 * 1024;
 const MAX_MESSAGES = 9000;
 const MAX_ATTEMPTS_AFTER_413 = 32;
 
-export type PublishState = "pending" | "deferred" | "accepted";
+export type PublishState = "pending" | "accepted" | number;
 
 export class PublishSizeError extends Error {
 	readonly status = 413;
@@ -41,8 +41,17 @@ export async function publishBatches(
 	if (!limit || overhead >= MAX_BYTES) throw new PublishSizeError("Publish metadata exceeds the collector limit");
 
 	const pending: number[] = [];
-	const deferred: number[] = [];
-	states.forEach((state, index) => (state === "deferred" ? deferred : pending).push(index));
+	const deferred: { index: number; order: number }[] = [];
+	let retryOrder = 0;
+	states.forEach((state, index) => {
+		if (typeof state === "number") {
+			deferred.push({ index, order: state });
+			retryOrder = Math.max(retryOrder, state);
+		} else {
+			pending.push(index);
+		}
+	});
+	deferred.sort((a, b) => a.order - b.order);
 
 	let batchLimit = limit;
 	let failure: unknown;
@@ -50,8 +59,7 @@ export async function publishBatches(
 	let remoteFailure: PublishSizeError | undefined;
 	let attemptsLeft = MAX_ATTEMPTS_AFTER_413;
 
-	for (const group of [pending, deferred]) {
-		for (const index of group) states[index] = "pending";
+	for (const group of [pending, deferred.map((event) => event.index)]) {
 		let start = 0;
 		while (start < group.length) {
 			let end = start;
@@ -104,7 +112,7 @@ export async function publishBatches(
 					batchLimit = Math.ceil(indices.length / 2);
 					continue;
 				}
-				states[indices[0]!] = "deferred";
+				states[indices[0]!] = ++retryOrder;
 				failure = error;
 				if (++rejected >= 2) throw error;
 				start = end;

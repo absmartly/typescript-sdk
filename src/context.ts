@@ -81,7 +81,8 @@ export class Context {
 	private _hashes?: Record<string, string | null>;
 	private _promise?: Promise<ContextData | void>;
 	private _publishing?: Promise<void>;
-	private readonly _deferred = new WeakSet<Exposure | GoalAchievement>();
+	private _autoFlushQueued = false;
+	private readonly _retryOrder = new WeakMap<Exposure | GoalAchievement, number>();
 	private _publishTimeout?: ReturnType<typeof setTimeout>;
 	private _refreshInterval?: ReturnType<typeof setInterval>;
 
@@ -774,7 +775,7 @@ export class Context {
 
 	private _setTimeout() {
 		if (this.isReady()) {
-			if (this._publishTimeout === undefined && this._opts.publishDelay >= 0) {
+			if (!this._autoFlushQueued && this._publishTimeout === undefined && this._opts.publishDelay >= 0) {
 				this._publishTimeout = setTimeout(() => {
 					this._flush();
 				}, this._opts.publishDelay);
@@ -814,7 +815,11 @@ export class Context {
 		}
 
 		if (this._publishing) {
-			const next = () => this._flush(callback, requestOptions);
+			if (!callback) this._autoFlushQueued = true;
+			const next = () => {
+				if (!callback) this._autoFlushQueued = false;
+				this._flush(callback, requestOptions);
+			};
 			this._publishing.then(next, next);
 			return;
 		}
@@ -894,7 +899,7 @@ export class Context {
 		const pendingExposures = this._exposures;
 		const pendingGoals = this._goals;
 		const states: PublishState[] = [...pendingExposures, ...pendingGoals].map((event) =>
-			this._deferred.has(event) ? "deferred" : "pending"
+			this._retryOrder.get(event) ?? "pending"
 		);
 
 		this._pending = 0;
@@ -903,9 +908,9 @@ export class Context {
 
 		const onFailure = (reason: unknown) => {
 			const unconfirmed = (event: Exposure | GoalAchievement, index: number) => {
-				if (states[index] === "deferred") this._deferred.add(event);
-				else this._deferred.delete(event);
-				return states[index] !== "accepted";
+				const state = states[index];
+				if (typeof state === "number") this._retryOrder.set(event, state);
+				return state !== "accepted";
 			};
 			const exposures = pendingExposures.filter(unconfirmed);
 			const goals = pendingGoals.filter((goal, i) => unconfirmed(goal, pendingExposures.length + i));

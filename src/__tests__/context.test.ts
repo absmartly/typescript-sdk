@@ -2972,6 +2972,28 @@ describe("Context", () => {
 			expect(publisher.publish).toHaveBeenCalledTimes(1);
 		});
 
+		it("coalesces automatic flushes queued during a slow failing publish", async () => {
+			const requests: string[][] = [];
+			const sdk = new SDK({
+				application: "website", environment: "test", endpoint: "https://example.test", apiKey: "test",
+				eventLogger: defaultEventLogger,
+				fetchImpl: async (_, init) => {
+					const body: PublishParams = JSON.parse(String(init!.body));
+					requests.push(body.goals!.map((goal) => goal.name));
+					await new Promise((resolve) => setTimeout(resolve, 500));
+					return new Response("outage", { status: 401 });
+				},
+			});
+			const context = sdk.createContextWith(contextParams, {}, { publishDelay: 100, refreshPeriod: 0 });
+			for (const name of ["a", "b", "c", "d"]) {
+				context.track(name);
+				await vi.advanceTimersByTimeAsync(100);
+			}
+			await vi.advanceTimersByTimeAsync(2500);
+			expect(requests).toEqual([["a"], ["a", "b", "c", "d"]]);
+			expect(context.pending()).toBe(4);
+		});
+
 		it("should not create multiple timers for multiple queued events", async () => {
 			const options = { publishDelay: 100, refreshPeriod: 0 };
 			(publisher.publish as ReturnType<typeof vi.fn>).mockReturnValue(Promise.resolve());
@@ -3203,6 +3225,27 @@ describe("Context", () => {
 			expect(context.pending()).toBe(0);
 		});
 
+		it("keeps unattempted rejects deferred when a retry stops before reaching them", async () => {
+			const delivered: string[] = [];
+			const { context } = setup((names) => {
+				if (names.some((name) => name.startsWith("bad"))) return 413;
+				delivered.push(...names);
+				return 200;
+			});
+			for (let i = 1; i <= 4; i++) {
+				context.track("bad" + i);
+				context.track("ok" + i);
+			}
+			for (let i = 0; i < 2; i++) {
+				await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+				expect(context.pending()).toBe(4);
+			}
+			context.track("fresh");
+			await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+			expect(delivered).toEqual(["ok1", "ok2", "ok3", "ok4", "fresh"]);
+			expect(context.pending()).toBe(4);
+		});
+
 		it("revisits recovered events even behind permanently rejected ones", async () => {
 			let recovering = false;
 			const { context, requests } = setup((names) => recovering && names.every((n) => n.startsWith("ok")) ? 200 : 413);
@@ -3247,7 +3290,7 @@ describe("Context", () => {
 			context.track("a");
 			context.track("b");
 			for (let i = 0; i < 200; i++) context.track(String(i));
-			await context.publish();
+			await expect(context.publish()).resolves.toBeUndefined();
 			expect(requests.length).toBeLessThan(32);
 			expect(context.pending()).toBe(0);
 		});
