@@ -107,7 +107,7 @@ export class DefaultClient implements Client {
 		const tryOnce = (): Promise<unknown> => {
 			const opts: RequestInit = {
 				method: options.method,
-				body: payload ?? (options.body !== undefined ? JSON.stringify(options.body, null, 0) : undefined),
+				body: payload ?? JSON.stringify(options.body),
 				signal: controller.signal,
 				keepalive: this._opts.keepalive && bytes <= 65536,
 			};

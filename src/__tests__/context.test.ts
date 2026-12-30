@@ -3078,14 +3078,16 @@ describe("Context", () => {
 	describe("default publish batches", () => {
 		const mib = 1024 * 1024;
 
-		function setup(reply: (names: string[]) => number, options: SDKOptions = {}) {
+		function setup(reply: (names: string[], body: PublishParams) => number, options: SDKOptions = {}) {
 			const requests: { names: string[]; bytes: number; keepalive?: boolean }[] = [];
-			const fetchImpl: typeof fetch = async (_, init) => {
+			const transport: [string, string | undefined, string | null][] = [];
+			const fetchImpl: typeof fetch = async (url, init) => {
+				transport.push([String(url), init!.method, new Headers(init!.headers).get("X-API-Key")]);
 				const json = String(init!.body);
 				const body: PublishParams = JSON.parse(json);
 				const names = [...(body.exposures ?? []), ...(body.goals ?? [])].map((event) => event.name);
 				requests.push({ names, bytes: new TextEncoder().encode(json).length, keepalive: init!.keepalive });
-				const status = reply(names);
+				const status = reply(names, body);
 				return new Response(status === 200 ? "{}" : "<html>rejected</html>", { status });
 			};
 			const sdk = new SDK({
@@ -3093,13 +3095,13 @@ describe("Context", () => {
 				eventLogger: defaultEventLogger, fetchImpl, ...options,
 			});
 			const context = sdk.createContextWith(contextParams, {}, contextOptions);
-			return { context, requests };
+			return { context, requests, transport };
 		}
 
 		it("drains an outage backlog using the UTF-8 size of the full wire body", async () => {
 			let failures = 3;
-			const { context, requests } = setup(() => failures-- > 0 ? 401 : 200);
-			context.attribute("shared", "界".repeat(400000));
+			const { context, requests, transport } = setup(() => failures-- > 0 ? 401 : 200);
+			context.attribute("shared", "界".repeat(200000));
 			const value = '😄"'.repeat(500000);
 			for (const name of ["a", "b", "c"]) {
 				context.track(name, { value });
@@ -3110,6 +3112,7 @@ describe("Context", () => {
 			await context.publish();
 			expect(requests.map((r) => r.names)).toEqual([["a"], ["a", "b"], ["a", "b"], ["a", "b"], ["c", "d"]]);
 			expect(requests.every((r) => r.bytes <= 9 * mib && r.keepalive === false)).toBe(true);
+			expect(transport).toEqual(Array(5).fill(["https://example.test/context", "PUT", "test"]));
 			expect(context.pending()).toBe(0);
 		});
 
@@ -3120,12 +3123,7 @@ describe("Context", () => {
 			for (let i = 0; i < 4501; i++) context.track(String(i));
 			const publishing = context.publish();
 			context.track("new");
-			const finalizing = context.finalize();
-			await Promise.all([
-				expect(publishing).rejects.toThrow("<html>rejected</html>"),
-				expect(finalizing).rejects.toThrow("<html>rejected</html>"),
-			]);
-			expect(context.isFinalized()).toBe(false);
+			await expect(publishing).rejects.toThrow("<html>rejected</html>");
 			expect(context.pending()).toBe(3);
 			await context.finalize();
 			expect(requests.map((r) => r.names)).toEqual([
@@ -3134,6 +3132,22 @@ describe("Context", () => {
 			]);
 			expect(context.pending()).toBe(0);
 			expect(context.isFinalized()).toBe(true);
+		});
+
+		it("uses keepalive only through 64 KiB of UTF-8 JSON", async () => {
+			const { context, requests } = setup(() => 200);
+			context.track("a", { value: "" });
+			await context.publish();
+			const prefix = "😄漢🌍！é";
+			const value = prefix + "x".repeat(65536 - requests[0]!.bytes - new TextEncoder().encode(prefix).length);
+			context.track("b", { value });
+			await context.publish();
+			context.track("c", { value: value + "x" });
+			await context.publish();
+			expect(requests.slice(1)).toEqual([
+				{ names: ["b"], bytes: 65536, keepalive: true },
+				{ names: ["c"], bytes: 65537, keepalive: false },
+			]);
 		});
 
 		it("sends a 10 MiB single event, retains one byte over and delivers later goals", async () => {
@@ -3170,17 +3184,94 @@ describe("Context", () => {
 			expect(context.pending()).toBe(0);
 		});
 
-		it("bounds consecutive single-event 413s and leaves the rest available for retry", async () => {
-			let status = 413;
-			const { context, requests } = setup(() => status);
-			for (const name of ["a", "b", "c", "d"]) context.track(name);
+		it("tries fresh events before two persistently rejected events on the next flush", async () => {
+			let reject = true;
+			const { context, requests } = setup((names) => reject && names.some((n) => n.startsWith("bad")) ? 413 : 200);
+			context.treatment("bad1");
+			for (const name of ["bad2", "c", "d"]) context.track(name);
 			await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
-			expect(context.pending()).toBe(4);
-			status = 200;
-			await context.publish();
 			expect(requests.map((r) => r.names)).toEqual([
-				["a", "b", "c", "d"], ["a", "b"], ["a"], ["b"], ["a", "b", "c", "d"],
+				["bad1", "bad2", "c", "d"], ["bad1", "bad2"], ["bad1"], ["bad2"],
 			]);
+			expect(context.pending()).toBe(4);
+			await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+			expect(requests[4]!.names).toEqual(["c", "d"]);
+			expect(context.pending()).toBe(2);
+			reject = false;
+			await context.publish();
+			expect(requests.at(-1)!.names).toEqual(["bad1", "bad2"]);
+			expect(context.pending()).toBe(0);
+		});
+
+		it("revisits recovered events even behind permanently rejected ones", async () => {
+			let recovering = false;
+			const { context, requests } = setup((names) => recovering && names.every((n) => n.startsWith("ok")) ? 200 : 413);
+			for (const name of ["bad1", "bad2", "ok1", "ok2"]) context.track(name);
+			for (let i = 0; i < 2; i++) await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+			recovering = true;
+			for (let i = 0; i < 2; i++) await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+			expect(requests.some((r) => r.names.join() === "ok1,ok2")).toBe(true);
+			expect(context.pending()).toBe(2);
+		});
+
+		it("sends valid events around unserializable goals and retains the invalid goal", async () => {
+			const { context, requests } = setup(() => 200);
+			const invalid: Record<string, unknown> = {};
+			invalid.self = invalid;
+			context.track("before");
+			context.track("invalid", { invalid });
+			context.track("after");
+			await expect(context.publish()).rejects.toThrow(TypeError);
+			expect(requests.flatMap((r) => r.names)).toEqual(["before", "after"]);
+			expect(context.pending()).toBe(1);
+			delete invalid.self;
+			await context.publish();
+			expect(requests.at(-1)!.names).toEqual(["invalid"]);
+		});
+
+		it("runs a queued finalize after a failing publish", async () => {
+			const statuses = [401, 200];
+			const { context, requests } = setup(() => statuses.shift()!);
+			context.track("first");
+			const publishing = context.publish();
+			context.track("second");
+			const finalizing = context.finalize();
+			await Promise.all([expect(publishing).rejects.toThrow("<html>rejected</html>"), finalizing]);
+			expect(requests.map((r) => r.names)).toEqual([["first"], ["first", "second"]]);
+			expect(context.isFinalized()).toBe(true);
+			expect(context.pending()).toBe(0);
+		});
+
+		it("increases batch size again after isolating a large pair", async () => {
+			const { context, requests } = setup((names) => names.includes("a") && names.includes("b") ? 413 : 200);
+			context.track("a");
+			context.track("b");
+			for (let i = 0; i < 200; i++) context.track(String(i));
+			await context.publish();
+			expect(requests.length).toBeLessThan(32);
+			expect(context.pending()).toBe(0);
+		});
+
+		it("stops after 32 additional requests when the server only accepts singles", async () => {
+			const { context, requests } = setup((names) => names.length > 1 ? 413 : 200);
+			for (let i = 0; i < 100; i++) context.track(String(i));
+			await expect(context.publish()).rejects.toThrow("<html>rejected</html>");
+			expect(requests).toHaveLength(33);
+			expect(context.pending()).toBe(100 - requests.filter((r) => r.names.length === 1).length);
+		});
+
+		it("serializes the first request before the caller can mutate nested properties", async () => {
+			const bodies: PublishParams[] = [];
+			const { context } = setup((_, body) => {
+				bodies.push(body);
+				return 200;
+			});
+			const cart = { items: [1, 2] };
+			context.track("buy", { cart });
+			const publishing = context.publish();
+			cart.items.length = 0;
+			await publishing;
+			expect(bodies[0]!.goals![0]!.properties).toEqual({ cart: { items: [1, 2] } });
 		});
 
 		it("retains the unsent tail when the caller aborts between requests", async () => {

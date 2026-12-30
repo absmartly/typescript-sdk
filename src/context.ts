@@ -1,6 +1,6 @@
 import { DefaultClient } from "./client";
 import { DefaultContextPublisher } from "./publisher";
-import { publishBatches } from "./publish-batches";
+import { publishBatches, type PublishState } from "./publish-batches";
 import { hashUnit } from "./hashing";
 import { VariantAssigner } from "./assigner";
 import { AudienceMatcher } from "./matcher";
@@ -81,6 +81,7 @@ export class Context {
 	private _hashes?: Record<string, string | null>;
 	private _promise?: Promise<ContextData | void>;
 	private _publishing?: Promise<void>;
+	private readonly _deferred = new WeakSet<Exposure | GoalAchievement>();
 	private _publishTimeout?: ReturnType<typeof setTimeout>;
 	private _refreshInterval?: ReturnType<typeof setInterval>;
 
@@ -813,10 +814,8 @@ export class Context {
 		}
 
 		if (this._publishing) {
-			this._publishing.then(
-				() => this._flush(callback, requestOptions),
-				(error) => callback?.(error || new Error("Publish failed")),
-			);
+			const next = () => this._flush(callback, requestOptions);
+			this._publishing.then(next, next);
 			return;
 		}
 
@@ -894,15 +893,22 @@ export class Context {
 		const client = this._publisher.publish === DefaultContextPublisher.prototype.publish ? this._sdk.getClient() : null;
 		const pendingExposures = this._exposures;
 		const pendingGoals = this._goals;
-		const delivered: boolean[] = [];
+		const states: PublishState[] = [...pendingExposures, ...pendingGoals].map((event) =>
+			this._deferred.has(event) ? "deferred" : "pending"
+		);
 
 		this._pending = 0;
 		this._exposures = [];
 		this._goals = [];
 
 		const onFailure = (reason: unknown) => {
-			const exposures = pendingExposures.filter((_, i) => !delivered[i]);
-			const goals = pendingGoals.filter((_, i) => !delivered[pendingExposures.length + i]);
+			const unconfirmed = (event: Exposure | GoalAchievement, index: number) => {
+				if (states[index] === "deferred") this._deferred.add(event);
+				else this._deferred.delete(event);
+				return states[index] !== "accepted";
+			};
+			const exposures = pendingExposures.filter(unconfirmed);
+			const goals = pendingGoals.filter((goal, i) => unconfirmed(goal, pendingExposures.length + i));
 			this._pending += exposures.length + goals.length;
 			this._exposures = exposures.concat(this._exposures);
 			this._goals = goals.concat(this._goals);
@@ -913,14 +919,12 @@ export class Context {
 		};
 
 		if (client instanceof DefaultClient && client.publish === DefaultClient.prototype.publish) {
-			this._publishing = Promise.resolve().then(() => publishBatches(
+			this._publishing = publishBatches(
 				request,
-				(payload, bytes) => client.publishBatch(payload, bytes, options),
-				(batch, start, end) => {
-					for (let i = start; i < end; i++) delivered[i] = true;
-					this._logEvent("publish", batch);
-				},
-			));
+				states,
+				(payload, bytes) => Promise.resolve().then(() => client.publishBatch(payload, bytes, options)),
+				(batch) => this._logEvent("publish", batch),
+			);
 			this._publishing.then(() => {
 				this._publishing = undefined;
 				callback?.();
@@ -930,7 +934,7 @@ export class Context {
 			});
 		} else {
 			try {
-				this._publisher.publish(request, this._sdk, this, options).then(() => {
+				Promise.resolve(this._publisher.publish(request, this._sdk, this, options)).then(() => {
 					this._logEvent("publish", request);
 					callback?.();
 				}, onFailure);

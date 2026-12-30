@@ -3,6 +3,9 @@ import type { PublishParams } from "./models";
 const TARGET_BYTES = 9 * 1024 * 1024;
 const MAX_BYTES = 10 * 1024 * 1024;
 const MAX_MESSAGES = 9000;
+const MAX_ATTEMPTS_AFTER_413 = 32;
+
+export type PublishState = "pending" | "deferred" | "accepted";
 
 export class PublishSizeError extends Error {
 	readonly status = 413;
@@ -27,72 +30,93 @@ function utf8Bytes(json: string): number {
 
 export async function publishBatches(
 	request: PublishParams,
+	states: PublishState[],
 	send: (payload: string, bytes: number) => Promise<unknown>,
-	accepted: (batch: PublishParams, start: number, end: number) => void,
+	accepted: (batch: PublishParams) => void,
 ): Promise<void> {
 	const { exposures = [], goals = [], ...metadata } = request;
-	const total = exposures.length + goals.length;
 	const limit = Math.floor(MAX_MESSAGES / Math.max(1, request.units.length));
 	const envelope = JSON.stringify(metadata).slice(0, -1);
 	const overhead = utf8Bytes(envelope) + 1;
 	if (!limit || overhead >= MAX_BYTES) throw new PublishSizeError("Publish metadata exceeds the collector limit");
 
+	const pending: number[] = [];
+	const deferred: number[] = [];
+	states.forEach((state, index) => (state === "deferred" ? deferred : pending).push(index));
+
 	let batchLimit = limit;
-	let failure: PublishSizeError | undefined;
+	let failure: unknown;
 	let rejected = 0;
-	let start = 0;
-	while (start < total) {
-		let end = start;
-		let bytes = overhead;
-		const exposureJson: string[] = [];
-		const goalJson: string[] = [];
-		while (end < total && end - start < batchLimit) {
-			const exposure = end < exposures.length;
-			const items = exposure ? exposureJson : goalJson;
-			const json = JSON.stringify(exposure ? exposures[end] : goals[end - exposures.length]);
-			const separator = items.length ? 1 : (exposure ? ',"exposures":[]' : ',"goals":[]').length;
-			const nextBytes = bytes + separator + utf8Bytes(json);
-			if (end > start && nextBytes > TARGET_BYTES) break;
-			bytes = nextBytes;
-			items.push(json);
-			end++;
-			if (bytes >= TARGET_BYTES) break;
-		}
+	let remoteFailure: PublishSizeError | undefined;
+	let attemptsLeft = MAX_ATTEMPTS_AFTER_413;
 
-		if (bytes > MAX_BYTES) {
-			failure = new PublishSizeError("Publish event exceeds the collector size limit");
-			start = end;
-			continue;
-		}
+	for (const group of [pending, deferred]) {
+		for (const index of group) states[index] = "pending";
+		let start = 0;
+		while (start < group.length) {
+			let end = start;
+			let bytes = overhead;
+			const exposureJson: string[] = [];
+			const goalJson: string[] = [];
+			const batch: PublishParams = { ...metadata };
+			const indices: number[] = [];
 
-		let payload = envelope;
-		const batch: PublishParams = { ...metadata };
-		if (exposureJson.length) {
-			payload += ',"exposures":[' + exposureJson.join(",") + "]";
-			batch.exposures = exposures.slice(start, end);
-		}
-		if (goalJson.length) {
-			payload += ',"goals":[' + goalJson.join(",") + "]";
-			batch.goals = goals.slice(Math.max(0, start - exposures.length), end - exposures.length);
-		}
-		try {
-			await send(payload + "}", bytes);
-		} catch (error) {
-			if (!(error instanceof PublishSizeError)) throw error;
-			if (end - start > 1) {
-				batchLimit = Math.ceil((end - start) / 2);
+			while (end < group.length && indices.length < batchLimit) {
+				const index = group[end]!;
+				const exposure = index < exposures.length;
+				const items = exposure ? exposureJson : goalJson;
+				let json: string;
+				try {
+					json = JSON.stringify(exposure ? exposures[index] : goals[index - exposures.length]);
+				} catch (error) {
+					failure = error || new Error("Cannot serialize publish event");
+					end++;
+					continue;
+				}
+				const separator = items.length ? 1 : (exposure ? ',"exposures":[]' : ',"goals":[]').length;
+				const nextBytes = bytes + separator + utf8Bytes(json);
+				if (indices.length && nextBytes > TARGET_BYTES) break;
+				if (nextBytes > MAX_BYTES) {
+					failure = new PublishSizeError("Publish event exceeds the collector size limit");
+					end++;
+					continue;
+				}
+				bytes = nextBytes;
+				items.push(json);
+				indices.push(index);
+				if (exposure) (batch.exposures ??= []).push(exposures[index]!);
+				else (batch.goals ??= []).push(goals[index - exposures.length]!);
+				end++;
+				if (bytes >= TARGET_BYTES) break;
+			}
+
+			if (!indices.length) break;
+			if (remoteFailure && attemptsLeft-- === 0) throw remoteFailure;
+			let payload = envelope;
+			if (exposureJson.length) payload += ',"exposures":[' + exposureJson.join(",") + "]";
+			if (goalJson.length) payload += ',"goals":[' + goalJson.join(",") + "]";
+			try {
+				await send(payload + "}", bytes);
+			} catch (error) {
+				if (!(error instanceof PublishSizeError)) throw error;
+				remoteFailure = error;
+				if (indices.length > 1) {
+					batchLimit = Math.ceil(indices.length / 2);
+					continue;
+				}
+				states[indices[0]!] = "deferred";
+				failure = error;
+				if (++rejected >= 2) throw error;
+				start = end;
 				continue;
 			}
-			failure = error;
-			if (++rejected >= 2) throw error;
-			start = end;
-			continue;
-		}
 
-		accepted(batch, start, end);
-		if (rejected) batchLimit = limit;
-		rejected = 0;
-		start = end;
+			for (const index of indices) states[index] = "accepted";
+			accepted(batch);
+			batchLimit = Math.min(limit, batchLimit * 2);
+			rejected = 0;
+			start = end;
+		}
 	}
 	if (failure) throw failure;
 }
