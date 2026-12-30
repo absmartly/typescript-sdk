@@ -2179,6 +2179,19 @@ describe("Context", () => {
 	});
 
 	describe("finalize()", () => {
+		it("allows a custom publisher to read the context synchronously during finalize", async () => {
+			const context = new Context(sdk, contextOptions, contextParams, getContextResponse as any);
+			const values: unknown[] = [];
+			publisher.publish.mockImplementationOnce(() => {
+				values.push(context.peekVariableValue("discount", 3));
+				return Promise.resolve();
+			});
+			context.track("first");
+			await context.finalize();
+			expect(values).toEqual([3]);
+			expect(context.isFinalized()).toBe(true);
+		});
+
 		it("should not call client publish when queue is empty", async () => {
 			const context = new Context(sdk, contextOptions, contextParams, getContextResponse as any);
 			expect(context.pending()).toEqual(0);
@@ -3501,18 +3514,48 @@ describe("Context", () => {
 			expect(context.pending()).toBe(0);
 		});
 
+		it.each([false, true])("avoids replaying a finalize attribute serializer that tracks a goal and publishes %s", async (publish) => {
+			const seen: PublishParams[] = [];
+			const { context, requests } = setup((_, body) => {
+				seen.push(body);
+				return 200;
+			});
+			const nested: Promise<void>[] = [];
+			const toJSON = vi.fn(() => {
+				if (context.getAttribute("added")) throw new Error("Repeated serialization");
+				context.attribute("added", 3);
+				context.unit("device_id", 42);
+				context.track("second");
+				if (publish) nested.push(context.publish());
+				return 2;
+			});
+			context.attribute("shared", { toJSON });
+			context.track("first");
+			await context.finalize();
+			await Promise.all(nested);
+			expect(requests.map((request) => request.names)).toEqual([["first"], ["second"]]);
+			expect(toJSON).toHaveBeenCalledTimes(1);
+			expect(seen[1]!.units).toEqual([...publishUnits, { type: "device_id", uid: hashUnit(42) }]);
+			expect(seen[1]!.attributes!.slice(-2)).toEqual([
+				{ name: "shared", value: 2, setAt: timeOrigin }, { name: "added", value: 3, setAt: timeOrigin },
+			]);
+			expect(context.pending()).toBe(0);
+			expect(context.isFinalized()).toBe(true);
+		});
+
 		it("waits for an empty reentrant publish without recapturing attributes on finalize", async () => {
 			const { context, requests } = setup(() => 200);
 			let nested: Promise<void> | undefined;
+			let settled = false;
 			const toJSON = vi.fn(() => {
 				if (nested) throw new Error("Repeated serialization");
-				nested = context.publish();
+				nested = context.publish().then(() => { settled = true; });
 				return undefined;
 			});
 			context.attribute("shared", { toJSON });
 			context.track("first");
 			await context.finalize();
-			await nested;
+			expect(settled).toBe(true);
 			expect(requests.map((request) => request.names)).toEqual([["first"]]);
 			expect(toJSON).toHaveBeenCalledTimes(1);
 			expect(context.isFinalized()).toBe(true);
@@ -3539,7 +3582,7 @@ describe("Context", () => {
 			expect(context.pending()).toBe(0);
 		});
 
-		it("preserves each publish's metadata when an attribute serializer publishes again", async () => {
+		it.each(["publish", "finalize"] as const)("preserves each publish's metadata when a %s attribute serializer publishes again", async (method) => {
 			const seen: PublishParams[] = [];
 			const { context } = setup((_, body) => {
 				seen.push(body);
@@ -3560,7 +3603,7 @@ describe("Context", () => {
 			context.attribute("cart", cart);
 			context.attribute("shared", { toJSON });
 			context.track("first");
-			const first = context.publish();
+			const first = context[method]();
 			expect(seen).toHaveLength(1);
 			await Promise.all([first, nested]);
 			expect(toJSON).toHaveBeenCalledTimes(1);
@@ -3576,6 +3619,7 @@ describe("Context", () => {
 				],
 			]);
 			expect(context.pending()).toBe(0);
+			expect(context.isFinalized()).toBe(method === "finalize");
 		});
 
 		it("restores both snapshots when queued metadata cannot be serialized after a failed send", async () => {

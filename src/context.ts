@@ -1,6 +1,6 @@
 import { DefaultClient } from "./client";
 import { DefaultContextPublisher } from "./publisher";
-import { publishBatches, PublishSnapshots, type PublishHistory, type PublishState } from "./publish-batches";
+import { publishBatches, PublishSnapshots, type FinalizeAttributes, type PublishHistory, type PublishState } from "./publish-batches";
 import { hashUnit } from "./hashing";
 import { VariantAssigner } from "./assigner";
 import { AudienceMatcher } from "./matcher";
@@ -55,7 +55,6 @@ type ContextOptionsInternal = {
 type PublishSlot = {
 	done: Promise<void>;
 	snapshots: PublishSnapshots;
-	hasNewEvents: boolean;
 	retry?: { exposures: Exposure[]; goals: GoalAchievement[] };
 };
 
@@ -86,7 +85,7 @@ export class Context {
 	private _failed: boolean;
 	private _failedError: Error | null = null;
 	private _finalized: boolean;
-	private _finalizing: { promise: Promise<void>; sealed: boolean } | null = null;
+	private _finalizing: { promise: Promise<void>; sealed: boolean; attributes: FinalizeAttributes } | null = null;
 	private _goals: GoalAchievement[];
 	private _index!: Record<string, Experiment>;
 	private _indexVariables!: Record<string, Experiment[]>;
@@ -967,12 +966,12 @@ export class Context {
 			const slot: PublishSlot = {
 				done: publishing.promise,
 				snapshots: previous?.snapshots ?? new PublishSnapshots(),
-				hasNewEvents: states.length > 0,
 			};
 			this._publishing = slot;
 
 			const send = async () => {
-				const snapshot = capture(() => slot.snapshots.capture(request));
+				const attributes = this._finalizing?.sealed ? this._finalizing.attributes : undefined;
+				const snapshot = capture(() => slot.snapshots.capture(request, attributes));
 				if (previous) {
 					await previous.done;
 					if (previous.retry) {
@@ -1144,15 +1143,11 @@ export class Context {
 				}
 
 				if (this._publishing || this.pending() > 0) {
-					const finalizing = { ...deferred(), sealed: true };
+					const finalizing = { ...deferred(), sealed: true, attributes: [] };
 					this._finalizing = finalizing;
 					const finish = (error?: Error) => {
-						if (!error && (this.pending() > 0 || this._publishing?.hasNewEvents)) {
+						if (!error && (this.pending() > 0 || this._publishing)) {
 							this._flush(finish, requestOptions);
-							return;
-						}
-						if (!error && this._publishing) {
-							this._publishing.done.then(() => finish());
 							return;
 						}
 						this._finalizing = null;

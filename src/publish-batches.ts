@@ -39,6 +39,7 @@ function encodeEvent(event: object) {
 }
 
 type AttributeValue = { json: string; error?: unknown };
+export type FinalizeAttributes = Array<{ source: unknown; encoded: AttributeValue }>;
 
 export class PublishSnapshots {
 	private readonly events = new WeakMap<object, ReturnType<typeof encodeEvent>>();
@@ -59,12 +60,17 @@ export class PublishSnapshots {
 		return encoded;
 	}
 
-	capture(request: PublishParams) {
+	capture(request: PublishParams, finalizedAttributes?: FinalizeAttributes) {
 		const { exposures = [], goals = [], attributes, ...metadata } = request;
 		for (const event of exposures) this.events.set(event, encodeEvent(event));
 		for (const event of goals) this.events.set(event, encodeEvent(event));
 		const prefix = JSON.stringify(metadata).slice(0, -1);
-		const fields = attributes?.map(({ name, value, setAt }) => ({ name, value: this.captureValue(value), setAt }));
+		const fields = attributes?.map(({ name, value, setAt }, index) => {
+			const previous = finalizedAttributes?.[index];
+			const encoded = previous && previous.source === value ? previous.encoded : this.captureValue(value);
+			if (finalizedAttributes) finalizedAttributes[index] = { source: value, encoded };
+			return { name, value: encoded, setAt };
+		});
 		return {
 			events: this.events,
 			get envelope() {
